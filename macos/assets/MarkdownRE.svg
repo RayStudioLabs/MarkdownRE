@@ -1,16 +1,43 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-<title>MarkdownRE — MR warm ivory application icon</title>
-<defs>
-  <linearGradient id="ivory" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
-    <stop offset="0" stop-color="#fffaf1"/><stop offset="0.55" stop-color="#f9f0e3"/><stop offset="1" stop-color="#eee2d0"/>
-  </linearGradient>
-  <linearGradient id="ink" x1="0" y1="0" x2="0.8" y2="1" gradientUnits="objectBoundingBox">
-    <stop offset="0" stop-color="#242528"/><stop offset="1" stop-color="#101215"/>
-  </linearGradient>
-</defs>
-<!-- Safe padding and transparent corners; monogram vector redrawn from the selected preview. -->
-<rect x="56" y="56" width="912" height="912" rx="204" fill="url(#ivory)"/>
-<g transform="translate(510 549) scale(2.43 2.67) translate(-288 -720)">
-<path fill="url(#ink)" fill-rule="evenodd" d="M 158 617 L 259 718 L 315 672 L 315 728 L 259 781 L 207 730 L 207 811 L 158 811 Z M 245 615 L 375 615 C 410 615 429 640 429 671 C 429 704 409 725 366 741 L 430 811 L 366 811 L 326 770 L 326 703 L 355 703 C 382 703 382 661 355 661 L 288 661 Z"/>
-</g>
+  <title>MarkdownRE blue calligraphic M</title>
+  <defs>
+    <linearGradient id="ink" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0" stop-color="#09288E"/>
+      <stop offset="0.52" stop-color="#4F9CFF"/>
+      <stop offset="1" stop-color="#ACE6FF"/>
+    </linearGradient>
+  </defs>
+  <path transform="translate(32 0)" fill="url(#ink)" d="
+    M 408 244
+    C 421 237 429 239 432 253
+    C 450 342 476 457 504 535
+    C 541 450 574 364 616 300
+    C 638 266 666 240 694 235
+    C 705 233 709 240 707 251
+    C 690 354 673 485 675 580
+    C 676 650 685 693 707 711
+    C 726 727 750 719 761 702
+    C 767 693 768 684 763 673
+    C 753 649 765 627 786 620
+    C 814 610 842 627 847 654
+    C 859 716 805 770 745 782
+    C 699 792 657 773 637 736
+    C 604 677 603 582 618 479
+    C 625 429 634 390 642 354
+    C 600 422 562 531 519 638
+    C 507 669 491 687 470 694
+    C 462 697 457 694 453 683
+    C 425 606 399 504 386 411
+    C 367 478 354 572 334 649
+    C 306 756 261 799 193 789
+    C 140 781 111 744 113 704
+    C 115 675 136 655 162 655
+    C 187 655 207 674 207 696
+    C 207 709 200 717 195 725
+    C 190 735 195 743 207 747
+    C 231 754 257 735 273 706
+    C 297 661 309 597 323 518
+    C 347 381 363 270 408 244
+    Z
+  "/>
 </svg>
