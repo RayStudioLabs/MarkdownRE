@@ -76,11 +76,21 @@ const dictionaries = require('../web/public/locales.json');
     assert.equal(await app.evaluate(() => globalThis.windowPrompt), secondId);
     assert(!second.isClosed());
     const closed = second.waitForEvent('close');
-    await app.evaluate(({Menu, dialog}, id) => {
+    const nativeClosed = app.evaluate(({BrowserWindow, Menu, dialog}, id) => {
+      const win = BrowserWindow.fromId(id);
+      // Wait for the main process to run its closed handlers, which rebuild the menu.
+      const finished = new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('Native window did not close')), 10_000);
+        win.once('closed', () => {
+          clearTimeout(timeout);
+          resolve();
+        });
+      });
       dialog.showMessageBox = async () => ({response:2});
       Menu.getApplicationMenu().getMenuItemById(`close-window-${id}`).click();
+      return finished;
     }, secondId);
-    await closed;
+    await Promise.all([closed, nativeClosed]);
     assert(!page.isClosed());
     assert.equal(await app.evaluate(({Menu}, id) => !!Menu.getApplicationMenu().getMenuItemById(`window-${id}`), secondId), false);
     const savedFile = path.join(dir, 'saved.md');
