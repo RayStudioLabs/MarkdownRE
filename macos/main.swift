@@ -229,10 +229,191 @@ final class SaveFormatChooser: NSObject {
     }
 }
 
-final class DocumentWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate {
+// A tab keeps its WebView, undo history and resource ID across window moves.
+final class DocumentGroup: NSObject, NSWindowDelegate {
+    let window = NSWindow(contentRect:NSRect(x:0,y:0,width:1100,height:750),
+                          styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+    private(set) var tabs: [DocumentWindow] = []
+    private(set) weak var selected: DocumentWindow?
+    weak var owner: AppDelegate?
+    private var moveTimer: Timer?
+
+    override init() {
+        super.init()
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        window.minSize = NSSize(width:600,height:400)
+        window.center()
+        window.titlebarAppearsTransparent = true
+        window.setFrameAutosaveName("DocumentWindow")
+        window.delegate = self
+    }
+
+    func attach(_ doc: DocumentWindow) {
+        doc.group = self
+        tabs.append(doc)
+        doc.container.frame = window.contentView!.bounds
+        doc.container.isHidden = true
+        window.contentView!.addSubview(doc.container)
+    }
+
+    func select(_ doc: DocumentWindow) {
+        guard tabs.contains(doc) else { return }
+        if selected !== doc {
+            selected?.showRequested = false
+            selected?.container.isHidden = true
+            selected = doc
+            doc.container.isHidden = false
+            window.makeFirstResponder(doc.web)
+        }
+        owner?.lastGroup = self
+        refresh()
+    }
+
+    func refresh() {
+        guard let current = selected else { return }
+        window.title = current.name
+        window.isDocumentEdited = current.text != current.savedText
+        window.representedURL = current.url
+        let items: [[String: Any]] = tabs.map { ["id":$0.tabID, "name":$0.name, "dirty":$0.text != $0.savedText] }
+        current.send(["type":"tabs", "items":items, "active":current.tabID])
+    }
+
+    private func remove(_ docs: [DocumentWindow]) {
+        let index = tabs.firstIndex(of: docs[0])!
+        for doc in docs {
+            doc.showRequested = false
+            doc.container.removeFromSuperview()
+        }
+        tabs.removeAll { docs.contains($0) }
+        if tabs.isEmpty {
+            selected = nil
+            window.close()
+        } else if let current = selected, tabs.contains(current) {
+            refresh()
+        } else {
+            tabs[min(index,tabs.count - 1)].show()
+        }
+    }
+
+    func closeTab(_ doc: DocumentWindow) {
+        guard tabs.contains(doc) else { return }
+        if tabs.count == 1 { window.performClose(nil); return }
+        if doc.text != doc.savedText { doc.show() }
+        guard doc.confirmClose() else { return }
+        remove([doc])
+        doc.dispose()
+    }
+
+    func transfer(_ doc: DocumentWindow, all: Bool, to destination: DocumentGroup) {
+        guard destination !== self, tabs.contains(doc) else { return }
+        let moving = all ? tabs : [doc]
+        let focus = all ? selected ?? doc : doc
+        destination.owner = owner
+        remove(moving)
+        moving.forEach(destination.attach)
+        focus.applyTheme(preferences.string(forKey:"theme") ?? "solarized-light")
+        focus.show()
+    }
+
+    private weak var highlighted: DocumentWindow?
+    private func highlight(_ target: DocumentWindow?) {
+        guard target !== highlighted else { return }
+        highlighted?.send(["type":"tabTarget", "show":false])
+        highlighted = target
+        target?.send(["type":"tabTarget", "show":true])
+    }
+
+    // Match the shared #tab-bar height, in AppKit points at 100% zoom.
+    private func overStrip(_ point: NSPoint) -> Bool {
+        window.frame.contains(point) && point.y >= window.contentLayoutRect.maxY + window.frame.minY - 34
+    }
+
+    private func target(at point: NSPoint, titleBar: Bool) -> DocumentGroup? {
+        for other in NSApp.orderedWindows where other.isVisible && !other.isMiniaturized && other.frame.contains(point) {
+            if other === window {
+                if titleBar { continue }
+                return nil
+            }
+            guard let target = other.delegate as? DocumentGroup else { return nil }
+            return !titleBar || target.overStrip(point) ? target : nil
+        }
+        return nil
+    }
+
+    func drag(_ action: String, doc: DocumentWindow, all: Bool) {
+        let point = NSEvent.mouseLocation
+        switch action {
+        case "start", "move": highlight(target(at:point, titleBar:false)?.selected)
+        case "cancel": highlight(nil)
+        case "end": drop(doc, all:all, at:point)
+        default: break
+        }
+    }
+
+    func drop(_ doc: DocumentWindow, all: Bool, at point: NSPoint, titleBar: Bool = false) {
+        highlight(nil)
+        if let other = target(at:point, titleBar:titleBar) {
+            transfer(doc, all:all, to:other)
+            return
+        }
+        if overStrip(point) { return }
+        guard !titleBar else { return }
+        let destination = all || tabs.count == 1 ? self : DocumentGroup()
+        let frame = window.frame
+        let screen = NSScreen.screens.first { $0.frame.contains(point) }
+        let proposed = NSRect(x:point.x - frame.width/2, y:point.y - frame.height + 40,
+                              width:frame.width, height:frame.height)
+        if destination !== self || !window.styleMask.contains(.fullScreen) {
+            destination.window.setFrame(destination.window.constrainFrameRect(proposed, to:screen), display:true)
+        }
+        transfer(doc, all:all, to:destination)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) { owner?.lastGroup = self }
+
+    func windowWillMove(_ notification: Notification) {
+        guard NSEvent.pressedMouseButtons & 1 != 0, moveTimer == nil else { return }
+        // AppKit tracks the title-bar drag in its own event loop.
+        let timer = Timer(timeInterval: 0.05, repeats:true) { [weak self] timer in
+            if NSEvent.pressedMouseButtons & 1 != 0 {
+                self?.highlight(self?.target(at:NSEvent.mouseLocation, titleBar:true)?.selected)
+                return
+            }
+            timer.invalidate()
+            self?.moveTimer = nil
+            guard let self = self, let doc = self.selected else { return }
+            self.drop(doc, all:true, at:NSEvent.mouseLocation, titleBar:true)
+        }
+        moveTimer = timer
+        RunLoop.main.add(timer, forMode:.common)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        for doc in tabs where doc.text != doc.savedText {
+            doc.show()
+            if !doc.confirmClose() { return false }
+        }
+        return true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        highlight(nil)
+        moveTimer?.invalidate()
+        selected = nil
+        tabs.forEach { $0.dispose() }
+        tabs.removeAll()
+    }
+}
+
+final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     let id = UUID().uuidString
+    let tabID = UUID().uuidString
     let server: ResourceServer
-    let window: NSWindow
+    fileprivate(set) var group: DocumentGroup
+    var window: NSWindow { group.window }
+    let container = NSView(frame:.zero)
+    var name: String { url?.lastPathComponent ?? (tr("untitled") + ".md") }
     let web: WKWebView
     let loadingView: NSView
     var url: URL?
@@ -243,11 +424,12 @@ final class DocumentWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler, 
     var newline = "\n"
     var modifiedAt: Date?
     var ready = false
-    private var showRequested = false
+    fileprivate var showRequested = false
     var closed: (() -> Void)?
     private var pdfExporter: PDFExporter?
 
-    init(server: ResourceServer, url: URL?) throws {
+    init(server: ResourceServer, url: URL?, group: DocumentGroup = DocumentGroup()) throws {
+        self.group = group
         self.server = server
         self.url = url
         let configuration = WKWebViewConfiguration()
@@ -267,14 +449,11 @@ final class DocumentWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler, 
         configuration.userContentController = controller
         web = WKWebView(frame:.zero, configuration:configuration)
         loadingView = NSView(frame: .zero)
-        window = NSWindow(contentRect:NSRect(x:0,y:0,width:1100,height:750),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
-        // Swift ARC owns this window; AppKit must not release it on close.
-        window.isReleasedWhenClosed = false
         super.init()
         if let url = url { try readFile(url) }
         controller.add(self, name:"app")
         web.navigationDelegate = self
-        let container = NSView(frame: window.contentView?.bounds ?? .zero)
+        container.autoresizingMask = [.width,.height]
         web.frame = container.bounds
         web.autoresizingMask = [.width, .height]
         loadingView.frame = container.bounds
@@ -282,14 +461,9 @@ final class DocumentWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler, 
         loadingView.wantsLayer = true
         container.addSubview(web)
         container.addSubview(loadingView)
-        window.delegate = self
-        window.contentView = container
-        window.minSize = NSSize(width:600,height:400)
-        window.center()
-        window.titlebarAppearsTransparent = true
+        group.attach(self)
+        group.select(self)
         applyTheme(preferences.string(forKey: "theme") ?? "solarized-light")
-        window.setFrameAutosaveName("DocumentWindow")
-        updateTitle()
         server.setFolder(url?.deletingLastPathComponent(), for:id)
         web.load(URLRequest(url:URL(string:server.origin)!))
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
@@ -360,6 +534,7 @@ final class DocumentWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler, 
         loadingView.layer?.backgroundColor = background.cgColor
     }
     func show() {
+        group.select(self)
         showRequested = true
         if window.isMiniaturized { window.deminiaturize(nil) }
         if loadingView.isHidden { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true) }
@@ -369,6 +544,7 @@ final class DocumentWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler, 
         if showRequested { show() }
     }
     private func showPreparedContent() {
+        guard showRequested else { reveal(); return }
         let snapshot = WKSnapshotConfiguration()
         snapshot.afterScreenUpdates = true
         web.takeSnapshot(with: snapshot) { [weak self] image, _ in
@@ -390,7 +566,7 @@ final class DocumentWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler, 
             }
         }
     }
-    func updateTitle() { window.title = url?.lastPathComponent ?? (tr("untitled") + ".md"); window.isDocumentEdited = text != savedText; window.representedURL = url }
+    func updateTitle() { group.refresh() }
     func send(_ message: [String:Any], completion: ((Bool) -> Void)? = nil) {
         guard ready, let data = try? JSONSerialization.data(withJSONObject:message), let json = String(data:data,encoding:.utf8) else { completion?(false); return }
         web.evaluateJavaScript("window.receiveNative(\(json))") { _, error in
@@ -412,12 +588,26 @@ final class DocumentWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler, 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, let data = message.body as? [String:Any], let type = data["type"] as? String else { return }
         switch type {
-        case "ready": ready = true; loadIntoWeb()
+        case "ready": ready = true; loadIntoWeb(); if group.selected === self { group.refresh() }
+        case "tab":
+            guard group.selected === self, let id = data["id"] as? String,
+                  let doc = group.tabs.first(where: { $0.tabID == id }) else { return }
+            switch data["action"] as? String {
+            case "select": doc.show()
+            case "close": group.closeTab(doc)
+            case let action?: group.drag(action, doc:doc, all:data["all"] as? Bool == true)
+            case nil: break
+            }
         case "displayReady": showPreparedContent()
         case "openDocument": (NSApp.delegate as? AppDelegate)?.openDocument(nil)
         case "reloadDocument": reloadDocument()
         case "saveDocument": _ = save()
-        case "changed": if let value = data["text"] as? String { text = value; updateTitle() }
+        case "changed":
+            if let value = data["text"] as? String {
+                let wasSaved = text == savedText
+                text = value
+                if wasSaved != (text == savedText) { updateTitle() }
+            }
         case "ratios":
             for key in ["horizontal","vertical"] { if let number = data[key] as? Double, (0.15...0.85).contains(number) { preferences.set(number,forKey:key) } }
         case "theme":
@@ -499,8 +689,12 @@ final class DocumentWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler, 
         let alert = NSAlert(); alert.messageText = tr("saveChanges"); alert.informativeText = tr("loseChanges"); alert.addButton(withTitle:tr("save")); alert.addButton(withTitle:tr("cancel")); alert.addButton(withTitle:tr("discard"))
         switch alert.runModal() { case .alertFirstButtonReturn: return save(); case .alertThirdButtonReturn: return true; default: return false }
     }
-    func windowShouldClose(_ sender: NSWindow) -> Bool { confirmClose() }
-    func windowWillClose(_ notification: Notification) { showRequested = false; server.setFolder(nil,for:id); web.configuration.userContentController.removeScriptMessageHandler(forName:"app"); closed?() }
+    func dispose() {
+        showRequested = false
+        server.setFolder(nil,for:id)
+        web.configuration.userContentController.removeScriptMessageHandler(forName:"app")
+        closed?()
+    }
     func showError(_ message: String) { let alert = NSAlert(); alert.messageText = message; alert.runModal() }
 }
 
@@ -647,24 +841,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func application(_ application: NSApplication, open urls: [URL]) { for url in urls { open(url) } }
     func application(_ sender: NSApplication, openFile filename: String) -> Bool { open(URL(fileURLWithPath:filename)); return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { for doc in windows where !doc.confirmClose() { return .terminateCancel }; return .terminateNow }
-    var active: DocumentWindow? { windows.first { $0.window === NSApp.keyWindow } }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { for doc in windows where doc.text != doc.savedText { doc.show(); if !doc.confirmClose() { return .terminateCancel } }; return .terminateNow }
+    weak var lastGroup: DocumentGroup?
+    var active: DocumentWindow? { (NSApp.keyWindow?.delegate as? DocumentGroup)?.selected }
     func open(_ url: URL?) {
         if let url = url, let existing = windows.first(where: { $0.url?.standardizedFileURL == url.standardizedFileURL }) { existing.show(); return }
         do {
-            let doc = try DocumentWindow(server:server,url:url)
+            let target = active?.group ?? lastGroup.flatMap { $0.tabs.isEmpty ? nil : $0 }
+                ?? windows.last(where: { !$0.group.tabs.isEmpty })?.group
+            let doc = try DocumentWindow(server:server,url:url,group:target ?? DocumentGroup())
             track(doc)
             doc.show(); if let url = url { recordRecent(url) }
         } catch { let a=NSAlert(); a.messageText=tr("openFailed"); a.informativeText=error.localizedDescription;a.runModal() }
     }
     func track(_ doc: DocumentWindow) {
         windows.append(doc)
+        doc.group.owner = self
+        lastGroup = doc.group
         doc.closed = { [weak self, weak doc] in
-            // Keep the document and its window alive until AppKit finishes the close callback.
-            DispatchQueue.main.async { [weak self, weak doc] in
-                guard let self = self, let doc = doc else { return }
-                self.windows.removeAll { $0 === doc }
-            }
+            guard let doc = doc else { return }
+            self?.windows.removeAll { $0 === doc }
+            // Keep the document and window alive until AppKit finishes its callback.
+            DispatchQueue.main.async { withExtendedLifetime(doc) {} }
         }
     }
     func recordRecent(_ url: URL) { var items=recents.filter {$0 != url.path}; items.insert(url.path,at:0); preferences.set(Array(items.prefix(50)),forKey:"recent"); updateRecent() }
@@ -716,9 +914,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let closeMenu = NSMenu(title: tr("closeDocument"))
-        let byTitle = Dictionary(grouping: windows, by: { $0.window.title })
+        let byTitle = Dictionary(grouping: windows, by: { $0.name })
         for (index, doc) in windows.enumerated() {
-            var title = doc.window.title
+            var title = doc.name
             if byTitle[title, default: []].count > 1 {
                 title = doc.url.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "\(title) (\(index + 1))"
             }
@@ -742,8 +940,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func closeDocumentWindow(_ item: NSMenuItem) {
         guard let doc = selectedDocument(item) else { return }
-        doc.show()
-        doc.window.performClose(item)
+        doc.group.closeTab(doc)
+    }
+    @objc func closeActive(_ sender: Any?) {
+        if let doc = active { doc.group.closeTab(doc) }
+        else { NSApp.keyWindow?.performClose(sender) }
     }
     @objc func findInDocument(_ sender: Any?) { active?.send(["type":"find"]) }
     @objc func layout(_ sender: NSMenuItem) { if let value = sender.representedObject as? String { active?.send(["type":"layout","layout":value]) } }
@@ -769,7 +970,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         func add(_ menu:NSMenu,_ title:String,_ action:Selector,_ key:String,_ modifiers:NSEvent.ModifierFlags = [.command]) { let item=NSMenuItem(title:title,action:action,keyEquivalent:key);item.target=self;item.keyEquivalentModifierMask=modifiers;menu.addItem(item) }
         add(fm,tr("new"),#selector(newDocument(_:)),"n");add(fm,tr("open"),#selector(openDocument(_:)),"o")
         recentMenu = NSMenu(title:tr("recent"));let recent=NSMenuItem(title:tr("recent"),action:nil,keyEquivalent:"");recent.submenu=recentMenu;fm.addItem(recent);updateRecent()
-        fm.addItem(.separator());add(fm,tr("save"),#selector(save(_:)),"s");add(fm,tr("saveAs"),#selector(saveAs(_:)),"s",[.command,.shift]);add(fm,tr("exportPdf"),#selector(exportPDF(_:)),"");fm.addItem(.separator());fm.addItem(withTitle:tr("close"),action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
+        fm.addItem(.separator());add(fm,tr("save"),#selector(save(_:)),"s");add(fm,tr("saveAs"),#selector(saveAs(_:)),"s",[.command,.shift]);add(fm,tr("exportPdf"),#selector(exportPDF(_:)),"");fm.addItem(.separator());add(fm,tr("close"),#selector(closeActive(_:)),"w")
         let edit=NSMenuItem();bar.addItem(edit);let em=NSMenu(title:tr("edit"));em.delegate=self;edit.submenu=em
         for (title,action,key) in [(tr("undo"),Selector(("undo:")),"z"),(tr("cut"),#selector(NSText.cut(_:)),"x"),(tr("copy"),#selector(NSText.copy(_:)),"c"),(tr("paste"),#selector(NSText.paste(_:)),"v"),(tr("selectAll"),#selector(NSText.selectAll(_:)),"a")] { em.addItem(withTitle:title,action:action,keyEquivalent:key) }
         em.addItem(.separator());add(em,tr("find"),#selector(findInDocument(_:)),"f")

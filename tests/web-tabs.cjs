@@ -1,0 +1,62 @@
+// Run after npm run build with Playwright Chromium and WebKit installed.
+const {chromium, webkit} = require('playwright');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+async function check(engine) {
+  const browser = await engine.launch();
+  try {
+    const page = await browser.newPage({viewport:{width:640,height:500}});
+    page.setDefaultTimeout(4000);
+    await page.route('http://localhost/**', route => {
+      const file = new URL(route.request().url()).pathname.slice(1) || 'index.html';
+      return route.fulfill({path:path.join(__dirname,'../web-dist',file)});
+    });
+    await page.addInitScript(() => {
+      window.actions = [];
+      window.desktopBridge = {
+        onMessage() {},
+        postMessage(message) {
+          if (message.type === 'tab') window.actions.push([message.action,message.id,message.all === true]);
+        }
+      };
+    });
+    await page.goto('http://localhost/');
+    await page.waitForFunction(() => typeof window.receiveNative === "function");
+    const name = '很长的文件名 <a> & Пример, notes for the next meeting.md';
+    const items = ['a.md', name, 'meeting-notes.md','four.md','five.md','six.md'].map((name,i) => ({name,id:String(i),dirty:i === 1}));
+    await page.evaluate(items => window.receiveNative({type:'tabs',items,active:'0'}),items);
+    const tabs = page.locator('.tab-select'), tip = page.locator('#tab-tip');
+    assert.equal(await tabs.count(),6);
+    assert.equal((await tabs.first().boundingBox()).y,0);
+    await tabs.nth(1).hover();
+    await tip.waitFor();
+    assert.equal(await tip.textContent(), name);
+    await tabs.nth(2).hover();
+    await tip.waitFor();
+    assert.equal(await tip.textContent(), items[2].name);
+    await page.setViewportSize({width:1280,height:500});
+    await tabs.nth(2).hover();
+    await page.waitForTimeout(500);
+    assert.equal(await tip.isVisible(),false);
+    await tabs.nth(1).click();
+    await page.locator('.tab-close').first().click();
+    for (const [source,cancel] of [[tabs.nth(1),false], [page.locator('#drag-tabs'),false], [tabs.nth(2),true]]) {
+      await source.hover();
+      await page.mouse.down();
+      await page.mouse.move(400,250);
+      if (cancel) await page.keyboard.press('Escape');
+      await page.mouse.up();
+    }
+    assert.deepEqual(await page.evaluate(() => window.actions), [
+      ['select','1',false],['close','0',false],
+      ['start','1',false],['end','1',false],
+      ['start','0',true],['end','0',true],
+      ['start','2',false],['cancel','2',false]
+    ]);
+    console.log('PASS tab strip',engine.name());
+  } finally { await browser.close(); }
+}
+
+(async () => { for (const engine of [chromium,webkit]) await check(engine); })()
+  .catch(error => {console.error(error); process.exitCode=1;});

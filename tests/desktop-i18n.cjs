@@ -59,8 +59,9 @@ const dictionaries = require('../web/public/locales.json');
       await page.waitForTimeout(100);
       assert.deepEqual(await app.evaluate(()=>globalThis.__defaultSettingsURLs),['ms-settings:defaultapps']);
     }
-    const firstId = await (await app.browserWindow(page)).evaluate(win => win.id);
-    const secondId = await (await app.browserWindow(second)).evaluate(win => win.id);
+    const [firstId,secondId] = await app.evaluate(({BaseWindow}) =>
+      BaseWindow.getAllWindows().find(win => win.tabs).tabs.map(tab => tab.id));
+    assert(secondId);
     await app.evaluate(({Menu}, id) => Menu.getApplicationMenu().getMenuItemById(`window-${id}`).click(), secondId);
     assert(await app.evaluate(({Menu}, id) => Menu.getApplicationMenu().getMenuItemById(`window-${id}`).checked, secondId));
     await second.locator('button[data-layout=editor]').click();
@@ -69,28 +70,18 @@ const dictionaries = require('../web/public/locales.json');
     await app.evaluate(({Menu, dialog}, id) => {
       Menu.getApplicationMenu().getMenuItemById(`window-${id}`).click();
       globalThis.windowPrompt = new Promise(resolve => {
-        dialog.showMessageBox = async target => { resolve(target.id); return {response:1}; };
+        dialog.showMessageBox = async target => { resolve(target.active.id); return {response:1}; };
       });
     }, firstId);
     await app.evaluate(({Menu}, id) => Menu.getApplicationMenu().getMenuItemById(`close-window-${id}`).click(), secondId);
     assert.equal(await app.evaluate(() => globalThis.windowPrompt), secondId);
     assert(!second.isClosed());
     const closed = second.waitForEvent('close');
-    const nativeClosed = app.evaluate(({BrowserWindow, Menu, dialog}, id) => {
-      const win = BrowserWindow.fromId(id);
-      // Wait for the main process to run its closed handlers, which rebuild the menu.
-      const finished = new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('Native window did not close')), 10_000);
-        win.once('closed', () => {
-          clearTimeout(timeout);
-          resolve();
-        });
-      });
+    await app.evaluate(({Menu, dialog}, id) => {
       dialog.showMessageBox = async () => ({response:2});
       Menu.getApplicationMenu().getMenuItemById(`close-window-${id}`).click();
-      return finished;
     }, secondId);
-    await Promise.all([closed, nativeClosed]);
+    await closed;
     assert(!page.isClosed());
     assert.equal(await app.evaluate(({Menu}, id) => !!Menu.getApplicationMenu().getMenuItemById(`window-${id}`), secondId), false);
     const savedFile = path.join(dir, 'saved.md');

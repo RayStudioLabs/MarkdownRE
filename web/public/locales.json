@@ -1,5 +1,6 @@
 {
   "en": {
+    "dragTabs": "Drag all tabs to another window",
     "language": "Language",
     "systemLanguage": "Follow system language",
     "file": "File",
@@ -157,6 +158,7 @@
     "confirmReload": "Discard unsaved changes and reload this document from disk?"
   },
   "zh-Hans": {
+    "dragTabs": "拖到另一窗口以移动全部标签页",
     "language": "语言",
     "systemLanguage": "跟随系统语言",
     "file": "文件",
@@ -314,6 +316,7 @@
     "confirmReload": "放弃未保存的修改，重新加载磁盘上的文档吗？"
   },
   "zh-Hant": {
+    "dragTabs": "拖到另一個視窗以移動所有分頁",
     "language": "語言",
     "systemLanguage": "跟隨系統語言",
     "file": "檔案",
@@ -471,6 +474,7 @@
     "confirmReload": "要放棄未儲存的修改，重新載入磁碟上的文件嗎？"
   },
   "de": {
+    "dragTabs": "Alle Tabs in ein anderes Fenster ziehen",
     "language": "Sprache",
     "systemLanguage": "Systemsprache verwenden",
     "file": "Datei",
@@ -628,6 +632,7 @@
     "confirmReload": "Ungespeicherte Änderungen verwerfen und die Datei neu laden?"
   },
   "fr": {
+    "dragTabs": "Faire glisser tous les onglets vers une autre fenêtre",
     "language": "Langue",
     "systemLanguage": "Suivre la langue du système",
     "file": "Fichier",
@@ -785,6 +790,7 @@
     "confirmReload": "Abandonner les modifications non enregistrées et recharger le fichier ?"
   },
   "es": {
+    "dragTabs": "Arrastra todas las pestañas a otra ventana",
     "language": "Idioma",
     "systemLanguage": "Seguir el idioma del sistema",
     "file": "Archivo",
@@ -942,6 +948,7 @@
     "confirmReload": "¿Descartar los cambios sin guardar y volver a cargar el archivo?"
   },
   "ja": {
+    "dragTabs": "すべてのタブを別のウインドウにドラッグ",
     "language": "言語",
     "systemLanguage": "システム言語に従う",
     "file": "ファイル",
@@ -1099,6 +1106,7 @@
     "confirmReload": "未保存の変更を破棄して、ディスクから書類を再読み込みしますか？"
   },
   "ko": {
+    "dragTabs": "모든 탭을 다른 창으로 드래그",
     "language": "언어",
     "systemLanguage": "시스템 언어 따르기",
     "file": "파일",
@@ -1256,6 +1264,7 @@
     "confirmReload": "저장하지 않은 변경 사항을 버리고 디스크에서 문서를 다시 불러올까요?"
   },
   "pt-BR": {
+    "dragTabs": "Arraste todas as abas para outra janela",
     "language": "Idioma",
     "systemLanguage": "Usar idioma do sistema",
     "file": "Arquivo",
@@ -1413,6 +1422,7 @@
     "confirmReload": "Descartar as alterações não salvas e recarregar o documento do disco?"
   },
   "it": {
+    "dragTabs": "Trascina tutte le schede in un’altra finestra",
     "language": "Lingua",
     "systemLanguage": "Segui la lingua del sistema",
     "file": "File",

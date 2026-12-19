@@ -15,7 +15,7 @@ const {_electron} = require('playwright');
   try {
     const page = await app.firstWindow();
     await page.waitForSelector('#preview table');
-    await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(1200,850));
+    await app.evaluate(({BaseWindow})=>BaseWindow.getAllWindows()[0].setSize(1200,850));
     await page.locator('[data-layout="horizontal"]').click();
     await page.evaluate(()=>document.querySelector('#workspace').style.setProperty('--ratio','28%'));
     const measured = await page.evaluate(() => {

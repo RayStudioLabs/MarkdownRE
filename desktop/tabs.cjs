@@ -1,0 +1,200 @@
+const {BaseWindow, screen} = require('electron');
+const path = require('node:path');
+
+// Each document keeps its own renderer. Moving a tab only reparents its view.
+function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
+  const recent = [];
+  let drag;
+
+  function remember(win) {
+    const index = recent.indexOf(win);
+    if (index >= 0) recent.splice(index, 1);
+    if (!win.isDestroyed()) recent.unshift(win);
+  }
+
+  function refresh(win) {
+    const doc = win.active;
+    if (!doc || win.isDestroyed()) return;
+    const dirty = doc.text !== doc.savedText;
+    win.setTitle(`${dirty ? '● ' : ''}${name(doc)} — MarkdownRE`);
+    win.setDocumentEdited(dirty);
+    send(doc, {
+      type:'tabs', active:String(doc.id),
+      items:win.tabs.map(tab => ({id:String(tab.id), name:name(tab), dirty:tab.text !== tab.savedText}))
+    });
+  }
+
+  function resize(win) {
+    const [width,height] = win.getContentSize();
+    win.active?.view.setBounds({x:0,y:0,width,height});
+  }
+
+  function activate(doc) {
+    const {win,view} = doc;
+    if (win.active !== doc) {
+      if (win.active) win.contentView.removeChildView(win.active.view);
+      win.active = doc;
+      win.contentView.addChildView(view);
+    }
+    resize(win);
+    refresh(win);
+    if (win.isFocused()) {
+      view.webContents.focus();
+      updateChecks(win);
+    }
+  }
+
+  function focus(doc) {
+    activate(doc);
+    if (doc.win.isMinimized()) doc.win.restore();
+    doc.win.show();
+    doc.win.focus();
+    doc.view.webContents.focus();
+  }
+
+  function remove(win, tabs) {
+    const index = win.tabs.indexOf(win.active);
+    win.tabs = win.tabs.filter(tab => !tabs.includes(tab));
+    if (tabs.includes(win.active)) {
+      win.contentView.removeChildView(win.active.view);
+      win.active = null;
+      if (win.tabs.length) activate(win.tabs[Math.min(index,win.tabs.length-1)]);
+    } else refresh(win);
+  }
+
+  async function close(win, tabs) {
+    if (win.closing || tabs.some(tab => tab.saving || tab.reloading || tab.exportingPDF)) return;
+    win.closing = true;
+    try {
+      for (const tab of tabs) {
+        tab.closing = true;
+        const ok = await confirmClose(tab);
+        tab.closing = false;
+        if (!ok || win.isDestroyed()) return;
+        remove(win,[tab]);
+        dispose(tab);
+      }
+      if (!win.tabs.length) win.destroy();
+    } finally {
+      win.closing = false;
+    }
+  }
+
+  function contains(bounds, x, y) {
+    return x >= bounds.x && x < bounds.x + bounds.width && y >= bounds.y && y < bounds.y + bounds.height;
+  }
+
+  function targetAt(source, x, y, stripOnly) {
+    if (!stripOnly && contains(source.getBounds(),x,y)) return;
+    return recent.find(win => {
+      if (win === source || win.closing || !win.isVisible() || win.isMinimized()) return false;
+      const bounds = win.getContentBounds();
+      return stripOnly ? contains({...bounds,height:34},x,y) : contains(win.getBounds(),x,y);
+    });
+  }
+
+  function highlight(target) {
+    if (!drag || target === drag.target) return;
+    if (drag.target?.active) send(drag.target.active,{type:'tabTarget',show:false});
+    drag.target = target;
+    if (target?.active) send(target.active,{type:'tabTarget',show:true});
+  }
+
+  function transfer(source, target, tabs, active) {
+    remove(source,tabs);
+    for (const tab of tabs) {
+      tab.win = target;
+      target.tabs.push(tab);
+    }
+    focus(active);
+    if (!source.tabs.length) source.destroy();
+  }
+
+  function createWindow(position = {}) {
+    const win = new BaseWindow({
+      width:1100,height:750,minWidth:600,minHeight:400,show:false,...position,
+      backgroundColor:'#fdf6e3',icon:path.join(__dirname,'../macos/assets/MarkdownRE.png')
+    });
+    win.tabs = [];
+    remember(win);
+    win.on('focus', () => { remember(win); updateChecks(win); win.active?.view.webContents.focus(); });
+    win.on('resize', () => resize(win));
+    win.on('close', event => {
+      event.preventDefault();
+      void close(win,[...win.tabs]);
+    });
+    win.on('closed', () => {
+      remember(win);
+      if (drag?.source === win) {
+        highlight(null);
+        drag = null;
+      }
+      for (const doc of win.tabs) dispose(doc);
+    });
+
+    // Linux does not report the end of a native move. The tab-strip grip
+    // supports the same whole-window drop on every platform.
+    let moving = false;
+    win.on('will-move', () => { moving = true; });
+    win.on('moved', () => {
+      if (!moving || win.closing || !win.active) return;
+      moving = false;
+      const {x,y} = screen.getCursorScreenPoint();
+      const target = targetAt(win,x,y,true);
+      if (target) transfer(win,target,win.tabs,win.active);
+    });
+    return win;
+  }
+
+  function handle(sender, {action,id,all,x,y}) {
+    const source = sender.win;
+    if (source.active !== sender || source.closing) return;
+    const tab = source.tabs.find(doc => String(doc.id) === id);
+    if (action === 'select' && tab) focus(tab);
+    if (action === 'close' && tab) void close(source,[tab]);
+    if (action === 'start') {
+      highlight(null);
+      drag = {source,tab,all:all === true};
+    }
+    if (drag?.source !== source) return;
+    if (action === 'start' || action === 'move') {
+      highlight(targetAt(source,x,y,false));
+      return;
+    }
+    if (action !== 'end' && action !== 'cancel') return;
+    const session = drag;
+    highlight(null);
+    drag = null;
+    if (action === 'cancel' || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    const active = session.all ? sender : session.tab;
+    if (!source.tabs.includes(active)) return;
+
+    let target = targetAt(source,x,y,false);
+    if (contains({...source.getContentBounds(),height:34},x,y)) return;
+    if (!target) {
+      const {width,height} = source.getBounds();
+      const screenArea = screen.getDisplayNearestPoint({x:Math.round(x),y:Math.round(y)}).workArea;
+      const position = {
+        x:Math.max(screenArea.x,Math.min(Math.round(x-width/2),screenArea.x+screenArea.width-width)),
+        y:Math.max(screenArea.y,Math.min(Math.round(y)-50,screenArea.y+screenArea.height-height))
+      };
+      if (session.all || source.tabs.length === 1) {
+        if (!source.isFullScreen()) source.setPosition(position.x,position.y);
+        return;
+      }
+      target = createWindow({...position,width,height});
+    }
+    transfer(source,target,session.all ? source.tabs : [active],active);
+  }
+
+  function add(doc) {
+    const win = recent.find(win => !win.closing) || createWindow();
+    doc.win = win;
+    win.tabs.push(doc);
+    activate(doc);
+  }
+
+  return {add, focus, refresh, handle, last:() => recent[0], close:doc => close(doc.win,[doc])};
+}
+
+module.exports = {createTabManager};

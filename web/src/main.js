@@ -1,3 +1,4 @@
+import {setupTabs} from './tabs.js';
 import {loadTranslations, resolveLanguage, translate} from './i18n.js';
 import {setupFind} from './find.js';
 import {syncPreviewScroll} from './scroll-sync.js';
@@ -16,6 +17,7 @@ const bridge = (type, data = {}) => {
   if (window.desktopBridge) window.desktopBridge.postMessage(message);
   else window.webkit?.messageHandlers?.app?.postMessage(message);
 };
+const tabs = setupTabs(bridge, t);
 function applyLanguage(value) {
   language = resolveLanguage(value, navigator.languages);
   document.documentElement.lang = language;
@@ -26,6 +28,7 @@ function applyLanguage(value) {
     if (element.hasAttribute('title')) element.title = text;
   }
   for (const element of document.querySelectorAll('[data-i18n-text]')) element.textContent = t(element.dataset.i18nText);
+  tabs.translate();
   updateOutlineUntitled();
   find.displayCount();
   const mac = !window.desktopBridge || window.desktopBridge.platform === 'darwin';
@@ -369,6 +372,8 @@ splitter.addEventListener('pointermove',event=>{
 splitter.addEventListener('pointerup',()=>bridge('ratios',{horizontal:state.horizontal,vertical:state.vertical}));
 $('#preview').addEventListener('click',event=>{const link=event.target.closest('a');if(link){const href=link.getAttribute('href');if(href && !href.startsWith('#')) {event.preventDefault();bridge('openLink',{href});}}});
 window.receiveNative = (message) => {
+  if(message.type==='tabs') tabs.update(message);
+  if(message.type==='tabTarget') tabs.highlight(message.show);
   if(message.type==='find') find.open();
   if(message.type==='document') {
     reloadButton.disabled = !message.hasFile;

@@ -332,3 +332,53 @@ for iteration in 0..<5 {
     precondition(releasedDocument == nil, "Closed document was retained on iteration \(iteration)")
 }
 print("Window lifecycle: 5 close operations completed without a crash or retained documents")
+
+// Open through the application entry point, including a second open before
+// the first WebView has finished loading.
+testDelegate.open(nil)
+testDelegate.open(nil)
+let firstTab = testDelegate.windows[0]
+let secondTab = testDelegate.windows[1]
+let originalGroup = firstTab.group
+precondition(firstTab.window === secondTab.window && originalGroup.selected === secondTab)
+let tabDeadline = Date(timeIntervalSinceNow: 12)
+while (firstTab.loadingView.isHidden == false || secondTab.loadingView.isHidden == false) && Date() < tabDeadline {
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+}
+precondition(firstTab.ready && secondTab.ready && originalGroup.selected === secondTab)
+secondTab.web.evaluateJavaScript("document.querySelector('.tab-select').click()")
+while originalGroup.selected !== firstTab && Date() < tabDeadline {
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+}
+precondition(originalGroup.selected === firstTab && secondTab.container.isHidden)
+firstTab.text = "unsaved"
+let firstWeb = firstTab.web
+originalGroup.drop(firstTab, all:false, at:NSPoint(x:-20000,y:-20000))
+let detached = firstTab.group
+precondition(detached !== originalGroup && originalGroup.selected === secondTab)
+precondition(firstWeb.window === detached.window && firstTab.text == "unsaved")
+testDelegate.open(nil)
+let thirdTab = testDelegate.windows.last!
+precondition(thirdTab.group === detached)
+// Leave part of each window exposed, then hit-test the document and title bar.
+originalGroup.window.setFrame(NSRect(x:20,y:55,width:650,height:500),display:true)
+detached.window.setFrame(NSRect(x:490,y:155,width:650,height:500),display:true)
+let thirdDeadline = Date(timeIntervalSinceNow: 12)
+while !thirdTab.loadingView.isHidden && Date() < thirdDeadline {
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+}
+let sourceFrame = originalGroup.window.frame
+detached.drop(firstTab, all:false, at:NSPoint(x:sourceFrame.minX + 50,y:sourceFrame.midY))
+precondition(originalGroup.tabs == [secondTab,firstTab] && detached.tabs == [thirdTab])
+let targetFrame = detached.window.frame
+originalGroup.drop(firstTab, all:true, at:NSPoint(x:targetFrame.midX,y:targetFrame.maxY - 25), titleBar:true)
+precondition(!originalGroup.window.isVisible && originalGroup.tabs.isEmpty)
+precondition(detached.tabs == [thirdTab,secondTab,firstTab] && detached.selected === firstTab)
+precondition(firstWeb === firstTab.web && firstWeb.window === detached.window && firstTab.text == "unsaved")
+firstTab.text = firstTab.savedText
+detached.closeTab(firstTab)
+precondition(detached.selected === secondTab && detached.tabs.count == 2)
+detached.window.performClose(nil)
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+precondition(testDelegate.windows.isEmpty)
+print("Tabs: opened, selected via WebKit, detached, moved, merged and closed with editor state intact")
