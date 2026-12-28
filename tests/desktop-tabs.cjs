@@ -12,11 +12,11 @@ const path = require('node:path');
   const app = await _electron.launch({
     executablePath:process.env.ELECTRON_TEST_BINARY || require('electron'),
     args:[...(process.env.ELECTRON_TEST_PACKAGED ? [] : [root]),'--user-data-dir='+path.join(dir,'profile'),
-      ...files,...(process.env.ELECTRON_TEST_CONTAINER ? ['--no-sandbox','--disable-gpu'] : [])]
+      ...(process.env.ELECTRON_TEST_CONTAINER ? ['--no-sandbox','--disable-gpu'] : [])]
   });
   try {
     const current = async () => app.evaluate(({BaseWindow})=>BaseWindow.getAllWindows().map(win=>({
-      bounds:win.getContentBounds(), active:win.active.id, ids:win.tabs.map(doc=>doc.id)
+      id:win.id, bounds:win.getContentBounds(), active:win.active?.id, ids:win.tabs.map(doc=>doc.id)
     })));
     const waitFor = async predicate => {
       for (let i=0;i<120;i++) {
@@ -26,7 +26,49 @@ const path = require('node:path');
       }
       assert.fail(JSON.stringify(await current()));
     };
+    const start = await app.firstWindow();
+    await start.waitForSelector('#start-open');
+    const [empty] = await current();
+    assert.deepEqual(empty.ids,[]);
+    assert.equal(empty.active,undefined);
+    assert.equal(await start.locator('#toolbar').isVisible(),false);
+    assert.deepEqual(await app.evaluate(({Menu})=>
+      Menu.getApplicationMenu().getMenuItemById('windowMenu').submenu.items.map(item=>item.enabled)),[false]);
+
+    const selectFiles = result => app.evaluate(({dialog}, result) => {
+      globalThis.pickerParent = new Promise(resolve => {
+        dialog.showOpenDialog = async (win,options) => {
+          resolve({id:win.id, properties:options.properties});
+          return result;
+        };
+      });
+    },result);
+    const pickerParent = () => app.evaluate(()=>globalThis.pickerParent);
+    await selectFiles({canceled:true,filePaths:[]});
+    await start.locator('#start-open').click();
+    assert.deepEqual(await pickerParent(),{id:empty.id,properties:['openFile','multiSelections']});
+    assert.deepEqual(await current(),[empty]);
+
+    await selectFiles({canceled:false,filePaths:[files[0]]});
+    const firstTab = app.waitForEvent('window');
+    await start.locator('#start-open').click();
+    const first = await firstTab;
+    await first.waitForSelector('#preview h1');
+    assert.equal(await first.locator('#preview h1').textContent(),'a.md');
+    assert.equal(await first.locator('.document-tab.active .tab-name').textContent(),'a.md');
+    assert.equal((await pickerParent()).id,empty.id);
+    const [single] = await waitFor(w=>w.length===1 && w[0].ids.length===1);
+    assert.equal(single.id,empty.id);
+    assert(start.isClosed());
+
+    await selectFiles({canceled:false,filePaths:files.slice(1)});
+    await app.evaluate(({BaseWindow,Menu}, id)=>{
+      const win = BaseWindow.getAllWindows().find(win=>win.id===id);
+      Menu.getApplicationMenu().getMenuItemById('openDocument').click(undefined,win);
+    },empty.id);
     const [initial] = await waitFor(w=>app.windows().length===3 && w.length===1 && w[0].ids.length===3);
+    assert.equal((await pickerParent()).id,empty.id);
+    assert.equal(initial.id,empty.id);
     const [,b,c] = initial.ids;
     assert.equal(initial.active,c);
     const pages = app.windows();
@@ -76,7 +118,7 @@ const path = require('node:path');
     assert.deepEqual(merged.ids,[b,...pair.ids]);
     assert.equal(merged.active,c);
     assert.match(await page.locator('.view-lines').innerText(),/retained/);
-    console.log('PASS: background close, tab split, cross-window drop, most recent window and whole-window merge preserve edits');
+    console.log('PASS: no startup document, file picker adds tabs in place, background close, tab split, cross-window drop, most recent window and whole-window merge preserve edits');
   } finally {
     await app.evaluate(({dialog})=>{dialog.showMessageBox=async()=>({response:2});}).catch(()=>{});
     await app.close();

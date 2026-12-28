@@ -26,13 +26,22 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
 
   function resize(win) {
     const [width,height] = win.getContentSize();
-    win.active?.view.setBounds({x:0,y:0,width,height});
+    (win.active?.view || win.startView)?.setBounds({x:0,y:0,width,height});
+  }
+
+  function closeStartPage(win) {
+    const view = win.startView;
+    if (!view) return;
+    win.startView = null;
+    if (!win.isDestroyed()) win.contentView.removeChildView(view);
+    if (!view.webContents.isDestroyed()) view.webContents.close();
   }
 
   function activate(doc) {
     const {win,view} = doc;
     if (win.active !== doc) {
       if (win.active) win.contentView.removeChildView(win.active.view);
+      closeStartPage(win);
       win.active = doc;
       win.contentView.addChildView(view);
     }
@@ -112,12 +121,12 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
 
   function createWindow(position = {}) {
     const win = new BaseWindow({
-      width:1100,height:750,minWidth:600,minHeight:400,show:false,...position,
+      title:'MarkdownRE',width:1100,height:750,minWidth:600,minHeight:400,show:false,...position,
       backgroundColor:'#fdf6e3',icon:path.join(__dirname,'../macos/assets/MarkdownRE.png')
     });
     win.tabs = [];
     remember(win);
-    win.on('focus', () => { remember(win); updateChecks(win); win.active?.view.webContents.focus(); });
+    win.on('focus', () => { remember(win); updateChecks(win); (win.active?.view || win.startView)?.webContents.focus(); });
     win.on('resize', () => resize(win));
     win.on('close', event => {
       event.preventDefault();
@@ -125,6 +134,7 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
     });
     win.on('closed', () => {
       remember(win);
+      closeStartPage(win);
       if (drag?.source === win) {
         highlight(null);
         drag = null;
@@ -187,14 +197,21 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
     transfer(source,target,session.all ? source.tabs : [active],active);
   }
 
-  function add(doc) {
-    const win = recent.find(win => !win.closing) || createWindow();
+  function attachStartPage(view) {
+    const win = createWindow();
+    win.startView = view;
+    win.contentView.addChildView(view);
+    resize(win);
+    return win;
+  }
+
+  function add(doc, win = recent.find(win => !win.closing) || createWindow()) {
     doc.win = win;
     win.tabs.push(doc);
     activate(doc);
   }
 
-  return {add, focus, refresh, handle, last:() => recent[0], close:doc => close(doc.win,[doc])};
+  return {add, attachStartPage, focus, refresh, handle, last:() => recent[0], close:doc => close(doc.win,[doc])};
 }
 
 module.exports = {createTabManager};

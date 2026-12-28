@@ -11,7 +11,11 @@ const dictionaries = require('../web/public/locales.json');
   const launch = () => _electron.launch({ executablePath:process.env.ELECTRON_TEST_BINARY || require('electron'), args });
   let app = await launch();
   try {
-    let page = await app.firstWindow();
+    const start = await app.firstWindow();
+    await start.waitForSelector('#start-new');
+    const firstTab = app.waitForEvent('window');
+    await start.locator('#start-new').click();
+    let page = await firstTab;
     await page.waitForSelector('#toolbar');
     assert(await page.locator('#reload-file').isDisabled());
     const secondWindow = app.waitForEvent('window');
@@ -100,7 +104,7 @@ const dictionaries = require('../web/public/locales.json');
     await app.close();
     app = await launch(); page = await app.firstWindow();
     await page.waitForFunction(() => document.documentElement.lang === 'ja');
-    assert.equal(await page.locator('#open-file').getAttribute('aria-label'), dictionaries.ja.openFile);
+    assert.equal(await page.locator('#start-open').textContent(), dictionaries.ja.open);
     assert.equal(await app.evaluate(({Menu}) => Menu.getApplicationMenu().getMenuItemById('file').label), dictionaries.ja.file);
     console.log('PASS: language menus, toolbar and help update for 10 languages and persist across restart');
   } finally { await app.close(); await fs.rm(dir, {recursive:true, force:true}); }

@@ -18,6 +18,12 @@ const bridge = (type, data = {}) => {
   else window.webkit?.messageHandlers?.app?.postMessage(message);
 };
 const tabs = setupTabs(bridge, t);
+if (window.desktopBridge && new URLSearchParams(location.search).has('start')) {
+  $('#app').hidden = true;
+  $('#start-page').hidden = false;
+  $('#start-open').onclick = () => bridge('openDocument');
+  $('#start-new').onclick = () => bridge('newDocument');
+}
 function applyLanguage(value) {
   language = resolveLanguage(value, navigator.languages);
   document.documentElement.lang = language;

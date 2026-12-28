@@ -6,6 +6,7 @@ const {fileURLToPath}=require('node:url');
 const {decodeDocument,encodeDocument,fileHash,atomicSave,confinedPath}=require('./files.cjs');
 const {openDefaultAppSettings}=require('./windows/default-app.cjs');
 const UI='markdownre://ui/index.html';
+const START_PAGE=UI+'?start';
 const dictionaries=require('../web-dist/locales.json');
 const languageNames={'zh-Hans':'简体中文','zh-Hant':'繁體中文',en:'English',de:'Deutsch',fr:'Français',es:'Español',ja:'日本語',ko:'한국어','pt-BR':'Português (Brasil)',it:'Italiano'};
 function resolveLanguage(value) {if (value && value !== 'system' && languageNames[value]) return value; const tag=app.getLocale().replaceAll('_','-').toLowerCase();if(tag==='zh'||tag.startsWith('zh-')){const parts=tag.split('-');return parts.includes('hant')?'zh-Hant':parts.includes('hans')?'zh-Hans':parts.some(part=>['tw','hk','mo'].includes(part))?'zh-Hant':'zh-Hans';}if(tag.startsWith('pt'))return 'pt-BR';return languageNames[tag.split('-')[0]]?tag.split('-')[0]:'en';}
@@ -13,6 +14,7 @@ function t(key){return dictionaries[resolveLanguage(preferences.language)]?.[key
 
 const webRoot=path.join(__dirname,'../web-dist');
 const documents=new Map();
+let startPage;
 const tabs=require('./tabs.cjs').createTabManager({
   send, name:doc=>doc.file?path.basename(doc.file):`${t('untitled')}.md`,
   confirmClose, updateChecks:updateWindowChecks,
@@ -27,13 +29,14 @@ let preferences={theme:'solarized-light',horizontal:0.5,vertical:0.5,language:'s
 const earlyFiles=[];
 protocol.registerSchemesAsPrivileged([{scheme:'markdownre',privileges:{standard:true,secure:true,supportFetchAPI:true,allowServiceWorkers:false}}]);
 if(!app.requestSingleInstanceLock()) {app.quit();} else {
+  const startup=app.whenReady().then(start).catch(error=>{dialog.showErrorBox(t('startupFailed'),localizedError(error));app.quit();});
   app.on('second-instance',async (_event,args)=>{
+    await startup;
     const files=documentArgs(args);
     if(files.length)for(const file of files)await openDocument(file);
-    else BaseWindow.getAllWindows()[0]?.focus();
+    else tabs.last()?.focus();
   });
-  app.on('open-file',(event,file)=>{event.preventDefault();if(app.isReady())void openDocument(file);else earlyFiles.push(file);});
-  app.whenReady().then(start).catch(error=>{dialog.showErrorBox(t('startupFailed'),localizedError(error));app.quit();});
+  app.on('open-file',(event,file)=>{event.preventDefault();if(app.isReady())void startup.then(()=>openDocument(file));else earlyFiles.push(file);});
 }
 app.on('window-all-closed',()=>app.quit());
 function documentArgs(args) {return args.slice(app.isPackaged?1:2).filter(arg=>!arg.startsWith('-')&&/\.(md|markdown|mdown|txt)$/i.test(arg)).map(file=>file.startsWith('file:')?fileURLToPath(file):path.resolve(file));}
@@ -43,7 +46,22 @@ const fileErrors={'无法识别文件编码，文件未打开。支持 UTF-8 和
 function localizedError(error){const message=error.message||String(error);return fileErrors[message]?t(fileErrors[message]):message;}
 function errorBox(doc,error){return dialog.showMessageBox(doc.win,{type:'error',message:localizedError(error)});}
 function storePreferences(){const data=JSON.stringify(preferences);preferencesQueue=preferencesQueue.then(()=>fs.writeFile(path.join(app.getPath('userData'),'preferences.json'),data)).catch(()=>{});}
-async function chooseOpen(){const result=await dialog.showOpenDialog({properties:['openFile','multiSelections'],filters:[{name:`Markdown / ${t('textFiles')}`,extensions:['md','markdown','mdown','txt']}]});if(!result.canceled)for(const file of result.filePaths)await openDocument(file);}
+async function chooseOpen(win) {
+  if (win?.isDestroyed() || win?.closing || win?.choosingFile) return;
+  if (win) win.choosingFile = true;
+  try {
+    const options = {
+      properties:['openFile','multiSelections'],
+      filters:[{name:`Markdown / ${t('textFiles')}`,extensions:['md','markdown','mdown','txt']}]
+    };
+    const result = await (win ? dialog.showOpenDialog(win,options) : dialog.showOpenDialog(options));
+    if (!result.canceled) for (const file of result.filePaths) await openDocument(file,win);
+  } catch (error) {
+    dialog.showErrorBox(t('openFailed'),localizedError(error));
+  } finally {
+    if (win) win.choosingFile = false;
+  }
+}
 function snapshot(doc){return new Promise((resolve,reject)=>{const action=randomUUID();const timer=setTimeout(()=>{doc.requests.delete(action);reject(new Error(t('editorUnresponsive')));},10000);doc.requests.set(action,{resolve:text=>{clearTimeout(timer);resolve(text);},reject});send(doc,{type:'requestContent',action});});}
 async function exportPDF(doc,file){
   if(doc.exportingPDF)return false;
@@ -107,20 +125,52 @@ async function confirmClose(doc){
   const r=await dialog.showMessageBox(doc.win,{type:'question',message:t('saveChanges'),detail:doc.file || `${t('untitled')}.md`,buttons:[t('save'),t('cancel'),t('discard')],defaultId:0,cancelId:1});
   return r.response===2||(r.response===0&&await save(doc)&&doc.text===doc.savedText);
 }
-async function openDocument(file){
+function createAppView(url) {
+  const view = new WebContentsView({webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true}});
+  const contents = view.webContents;
+  contents.setWindowOpenHandler(()=>({action:'deny'}));
+  contents.on('will-navigate',(event,destination)=>{if(destination!==url)event.preventDefault();});
+  contents.session.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));
+  contents.session.setPermissionCheckHandler(()=>false);
+  return view;
+}
+
+function viewPreferences() {
+  return {type:'preferences',...preferences,language:resolveLanguage(preferences.language)};
+}
+
+async function showStartPage() {
+  const view = createAppView(START_PAGE);
+  const win = tabs.attachStartPage(view);
+  const page = {win,contents:view.webContents};
+  startPage = page;
+  page.contents.once('destroyed',()=>{if(startPage===page)startPage=null;});
   try {
-    if(file){file=await fs.realpath(file);const existing=[...documents.values()].find(d=>d.file===file);if(existing){tabs.focus(existing);return;}}
+    await page.contents.loadURL(START_PAGE);
+  } catch (error) {
+    if (!win.isDestroyed() && !win.active) throw error;
+    return;
+  }
+  if (!win.isDestroyed() && !win.active) win.show();
+}
+
+async function openDocument(file, win){
+  try {
+    if (win?.isDestroyed() || win?.closing) return;
+    if (file) {
+      file=await fs.realpath(file);
+      if (win?.isDestroyed() || win?.closing) return;
+      const existing=[...documents.values()].find(doc=>doc.file===file);
+      if(existing){tabs.focus(existing);return;}
+    }
     const format=file?decodeDocument(await fs.readFile(file)):{text:'',encoding:'utf8',bom:false,newline:'\n',hash:null};
-    const view=new WebContentsView({webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true}});
+    if (win?.isDestroyed() || win?.closing) return;
+    const view=createAppView(UI);
     const contents=view.webContents;
     const doc={view,id:contents.id,file,format,text:format.text,savedText:format.text,token:randomUUID(),requests:new Map(),closing:false,ready:false};
     documents.set(doc.id,doc);
-    contents.setWindowOpenHandler(()=>({action:'deny'}));
-    contents.on('will-navigate',(event,url)=>{if(url!==UI)event.preventDefault();});
-    contents.session.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));
-    contents.session.setPermissionCheckHandler(()=>false);
     contents.on('render-process-gone',()=>{if(!doc.win.isDestroyed()){tabs.focus(doc);void errorBox(doc,new Error(t('editorStopped')));}});
-    tabs.add(doc);
+    tabs.add(doc,win);
     makeMenu();
     await contents.loadURL(UI);
     if(doc.win.active===doc)tabs.focus(doc);
@@ -147,6 +197,7 @@ function focused(){return (BaseWindow.getFocusedWindow() || tabs.last())?.active
 function setLanguage(value) {
   if (value !== 'system' && !languageNames[value]) return;
   preferences.language = value; storePreferences(); makeMenu();
+  startPage?.contents.send('native-message',viewPreferences());
   for (const doc of documents.values()) { updateTitle(doc); send(doc, {type:'language',language:resolveLanguage(value)}); }
   for (const win of BaseWindow.getAllWindows()) {
     if (win.__markdownHelp) { win.setTitle(t('syntax')); void win.webContents.executeJavaScript(`window.__markdownREInitialLanguage=${JSON.stringify(resolveLanguage(value))}; window.setHelpLanguage?.(window.__markdownREInitialLanguage)`); }
@@ -196,7 +247,7 @@ function documentMenuItems() {
 }
 function makeMenu(){Menu.setApplicationMenu(Menu.buildFromTemplate([
  ...(process.platform==='darwin'?[{role:'appMenu'}]:[]),
- {id:'file',label:t('file'),submenu:[{id:'newDocument',label:t('new'),accelerator:'CmdOrCtrl+N',click:()=>openDocument()},{label:t('open'),accelerator:'CmdOrCtrl+O',click:chooseOpen},{label:t('recent'),submenu:[{role:'recentDocuments',submenu:[{role:'clearRecentDocuments',label:t('clearRecent')}]}]},{type:'separator'},{label:t('save'),accelerator:'CmdOrCtrl+S',click:()=>{const d=focused();if(d)void save(d);}},{id:'saveAs',label:t('saveAs'),accelerator:'CmdOrCtrl+Shift+S',click:()=>{const d=focused();if(d)void save(d,true);}},{id:'exportPdf',label:t('exportPdf'),click:()=>{const d=focused();if(d)void choosePDFExport(d);}},...(process.platform==='win32'?[{type:'separator'},{id:'defaultApp',label:t('defaultApp'),click:()=>void openDefaultAppSettings({dialog,shell,win:BaseWindow.getFocusedWindow(),t})}]:[]),{type:'separator'},{accelerator:'CmdOrCtrl+W',label:t('close'),click:()=>{const d=focused();if(d)void tabs.close(d);else BaseWindow.getFocusedWindow()?.close();}},{role:'quit',label:t('quit')}]},
+ {id:'file',label:t('file'),submenu:[{id:'newDocument',label:t('new'),accelerator:'CmdOrCtrl+N',click:()=>openDocument()},{id:'openDocument',label:t('open'),accelerator:'CmdOrCtrl+O',click:(_item,win)=>chooseOpen(win?.tabs ? win : tabs.last())},{label:t('recent'),submenu:[{role:'recentDocuments',submenu:[{role:'clearRecentDocuments',label:t('clearRecent')}]}]},{type:'separator'},{label:t('save'),accelerator:'CmdOrCtrl+S',click:()=>{const d=focused();if(d)void save(d);}},{id:'saveAs',label:t('saveAs'),accelerator:'CmdOrCtrl+Shift+S',click:()=>{const d=focused();if(d)void save(d,true);}},{id:'exportPdf',label:t('exportPdf'),click:()=>{const d=focused();if(d)void choosePDFExport(d);}},...(process.platform==='win32'?[{type:'separator'},{id:'defaultApp',label:t('defaultApp'),click:()=>void openDefaultAppSettings({dialog,shell,win:BaseWindow.getFocusedWindow(),t})}]:[]),{type:'separator'},{accelerator:'CmdOrCtrl+W',label:t('close'),click:()=>{const d=focused();if(d)void tabs.close(d);else BaseWindow.getFocusedWindow()?.close();}},{role:'quit',label:t('quit')}]},
  {id:'edit',label:t('edit'),submenu:[{label:t('undo'),accelerator:'CmdOrCtrl+Z',click:()=>{const d=focused();if(d)send(d,{type:'edit',command:'undo'});}},{label:t('redo'),accelerator:'CmdOrCtrl+Shift+Z',click:()=>{const d=focused();if(d)send(d,{type:'edit',command:'redo'});}},{type:'separator'},{role:'cut',label:t('cut')},{role:'copy',label:t('copy')},{role:'paste',label:t('paste')},{role:'selectAll',label:t('selectAll')},{type:'separator'},{label:t('find'),accelerator:'CmdOrCtrl+F',click:()=>{const d=focused();if(d)send(d,{type:'find'});}}]},
  {id:'view',label:t('view'),submenu:[...['preview','horizontal','vertical','editor'].map(layout=>({label:t(layout),click:()=>{const d=focused();if(d)send(d,{type:'layout',layout});}})),{type:'separator'},{label:t('language'),submenu:[{id:'language-system',type:'radio',label:t('systemLanguage'),checked:preferences.language==='system',click:()=>setLanguage('system')},{type:'separator'},...Object.entries(languageNames).map(([id,name])=>({id:`language-${id}`,type:'radio',label:name,checked:preferences.language===id,click:()=>setLanguage(id)}))]},{type:'separator'},{role:'togglefullscreen',label:t('fullscreen')}]},
  {id:'windowMenu',label:t('windowMenu'),submenu:documentMenuItems()},
@@ -206,14 +257,21 @@ async function start(){
   await fs.mkdir(app.getPath('userData'),{recursive:true});try{const p=JSON.parse(await fs.readFile(path.join(app.getPath('userData'),'preferences.json'),'utf8'));if(themes.has(p.theme))preferences.theme=p.theme;if(p.language==='system'||languageNames[p.language])preferences.language=p.language;for(const k of ['horizontal','vertical'])if(Number.isFinite(p[k])&&p[k]>=0.15&&p[k]<=0.85)preferences[k]=p[k];}catch{}
   protocol.handle('markdownre',resource);
   ipcMain.on('app-message',(event,message)=>{
+    if (!event.senderFrame || event.senderFrame!==event.sender.mainFrame || !message || typeof message.type!=='string') return;
+    if (event.sender===startPage?.contents && event.senderFrame.url===START_PAGE) {
+      if (message.type==='ready') startPage.contents.send('native-message',viewPreferences());
+      if (message.type==='openDocument') void chooseOpen(startPage.win);
+      if (message.type==='newDocument' && !startPage.win.active) void openDocument(undefined,startPage.win);
+      return;
+    }
     const doc=documents.get(event.sender.id);
-    if(!doc||event.senderFrame!==event.sender.mainFrame||event.senderFrame.url!==UI||!message||typeof message.type!=='string')return;
+    if (!doc || event.senderFrame.url!==UI) return;
     switch(message.type){
       case 'tab':tabs.handle(doc,message);break;
-      case 'ready':doc.ready=true;updateTitle(doc);send(doc,{type:'preferences',...preferences,language:resolveLanguage(preferences.language)});send(doc,{type:'document',text:doc.text,hasFile:!!doc.file,base:`markdownre://document/${doc.token}/`});break;
+      case 'ready':doc.ready=true;updateTitle(doc);send(doc,viewPreferences());send(doc,{type:'document',text:doc.text,hasFile:!!doc.file,base:`markdownre://document/${doc.token}/`});break;
       case 'changed':if(typeof message.text==='string'){const dirty=doc.text!==doc.savedText;doc.text=message.text;if(dirty!==(doc.text!==doc.savedText))updateTitle(doc);}break;
       case 'content':if(typeof message.text==='string'){const request=doc.requests.get(message.action);doc.requests.delete(message.action);request?.resolve(message.text);}break;
-      case 'openDocument':void chooseOpen();break;
+      case 'openDocument':if(doc.win.active===doc)void chooseOpen(doc.win);break;
       case 'reloadDocument':void reloadDocument(doc);break;
       case 'saveDocument':void save(doc);break;
       case 'theme':if(themes.has(message.theme)){preferences.theme=message.theme;storePreferences();for(const d of documents.values())send(d,{type:'theme',theme:message.theme});if(aboutWindow&&!aboutWindow.isDestroyed())void aboutWindow.webContents.executeJavaScript(`window.setAboutTheme?.(${JSON.stringify(message.theme)})`);}break;
@@ -221,5 +279,7 @@ async function start(){
       case 'openLink':try{const url=new URL(message.href);if(['https:','http:','mailto:'].includes(url.protocol))void shell.openExternal(url.href).catch(e=>errorBox(doc,e));}catch{}break;
     }
   });
-  makeMenu();const files=[...earlyFiles,...documentArgs(process.argv)];if(files.length)for(const file of files)await openDocument(file);else await openDocument();
+  makeMenu();
+  for (const file of [...earlyFiles,...documentArgs(process.argv)]) await openDocument(file);
+  if (!tabs.last()) await showStartPage();
 }
