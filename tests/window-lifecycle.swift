@@ -265,6 +265,10 @@ precondition(longPages.contains { $0.contains("LongHeading") && $0.contains("Lon
 let nestedLongPDF = exportTableFixture("# Document\n\n" + sectionFiller + "## ParentLong\n\nParent introduction.\n\n### ChildLong\n\n" + longTable, name: "heading-nested-long")
 let nestedLongPages = (0..<nestedLongPDF.pageCount).map { visibleText(nestedLongPDF.page(at: $0)!) }
 precondition(nestedLongPages.contains { $0.contains("ParentLong") && $0.contains("Parent introduction") && $0.contains("ChildLong") && $0.contains("LongHeadA") && $0.contains("LongRow1") }, "Parent and child headings must stay with the opening of a long table")
+for fixture in [sectionPDF, narrativePDF, nestedPDF, nestedLongPDF] {
+    precondition(fixture.page(at: 0)?.string?.contains("Document") == true,
+                 "A collapsed heading margin created an empty first page")
+}
 let rowPattern = try NSRegularExpression(pattern: "LongRow([0-9]+)")
 let allTableText = longPages.joined(separator: "\n") as NSString
 let rows = rowPattern.matches(in: allTableText as String, range: NSRange(location: 0, length: allTableText.length)).compactMap { Int(allTableText.substring(with: $0.range(at: 1))) }
@@ -309,6 +313,20 @@ func checkDiskPDF() throws {
     print("PDF batches: 90k hidden lines skipped, 500 numbered paragraphs in order over \(pages.count) nonempty pages")
 }
 try checkDiskPDF()
+
+// Exercise much narrower line gaps, both explicit Markdown line breaks and
+// natural wrapping of one uninterrupted paragraph across physical pages.
+func checkFlowPDF(_ name: String, prefix: String, count: Int, separator: String) {
+    let rows = (1...count).map { String(format: prefix + "%04d", $0) }
+    let pdf = exportTableFixture(rows.joined(separator: separator), name: name)
+    let pages = (0..<pdf.pageCount).map { pdf.page(at: $0)?.string ?? "" }
+    let printed = pages.flatMap { $0.split(whereSeparator: \.isWhitespace).map(String.init) }
+    precondition(pages.count > 1 && pages.allSatisfy { $0.contains(prefix) } && printed == rows,
+                 "\(name) repeated, dropped or reordered text at a page boundary")
+    print("PDF flow: \(name) extracted \(printed.count) items in order across \(pages.count) nonempty pages")
+}
+checkFlowPDF("print-lines", prefix: "DenseItem", count: 600, separator: "  \n")
+checkFlowPDF("print-wrapped", prefix: "FlowItem", count: 900, separator: " ")
 
 let snapshotStart = Date()
 var snapshotFinished = false
