@@ -222,5 +222,5 @@ export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
     if (window.desktopBridge) bridge('nativeEdit', {command});
     else document.execCommand(command);
   }
-  return {focus, nativePaste, nativeEdit, enqueue, afterPaste, settled:() => pending || Promise.resolve()};
+  return {focus, nativePaste, nativeEdit, enqueue, afterPaste};
 }

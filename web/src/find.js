@@ -19,7 +19,7 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
   let current = 0, invalid = false, visible;
   let spans = [], domIndex, previewCurrent = false;
   let decoration, decorationOwner, fallbackRange, pinnedTop, navigation = 0, revealing = false;
-  let cancelSearch, cancelReplace, positions, longPattern, searchFailed, searchedSource, searchedVersion;
+  let cancelSearch, cancelReplace, pendingReplacement, positions, longPattern, searchFailed, searchedSource, searchedVersion;
   const fresh = () => getSource() === searchedSource && searchedSource?.version === searchedVersion;
   const size = () => positions?.count ?? 0;
   const hitAt = i => {
@@ -312,14 +312,22 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
           return paged.beginReplace(start,end);
         });
     }
-    const sameEditor = () => !panel.hidden && !row.hidden && !byId('app').inert && canEdit() &&
+    // Native close freezes new input while waiting for edits that have
+    // already started. The freeze itself must not discard this replacement.
+    const sameEditor = () => !panel.hidden && !row.hidden && canEdit() &&
       getEditor() === editor && getPaged() === paged && getSource() === source && value === query.value &&
       template === field.value && pressed(regexButton) === regex && pressed(caseButton) !== pattern.ignoreCase;
     searchFailed = false;
+    let resolve;
+    const pending = pendingReplacement = new Promise(done => { resolve = done; });
     const cancel = runFind({
       getText, source, pattern, width:regex ? 0 : value.length,
       replacement:{template, regex, hit:replaceAll ? null : {start,end}},
       beginReplace, current:() => sameEditor() && pattern === longPattern,
+      settled(success) {
+        if (pendingReplacement === pending) pendingReplacement = null;
+        resolve(success);
+      },
       finish(length) {
         if (cancelReplace === cancel) cancelReplace = null;
         if (source && sameEditor() && source.version === version + 1) refresh({anchor:anchor(length), scroll:true});
@@ -360,6 +368,7 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
 
   return {
     open, close, layoutChanged, displayCount, windowChanged,
+    get pendingReplacement() { return pendingReplacement; },
     contentChanged() { previewCurrent = false; refresh(); },
     previewHidden() {
       clearHighlight();

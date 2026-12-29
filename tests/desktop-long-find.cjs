@@ -23,7 +23,9 @@ const path = require('node:path');
     await app.evaluate(({dialog, ipcMain}) => {
       dialog.showMessageBox = async () => ({response:2});
       globalThis.operations = [];
+      globalThis.saveCount = 0;
       ipcMain.on('app-message', (_, message) => {
+        if (message.type === 'saveDocument') globalThis.saveCount++;
         if (message.type === 'editSource') globalThis.operations.push(1);
         if (message.type === 'changed') globalThis.operations.push(message.changes?.length);
       });
@@ -155,6 +157,46 @@ const path = require('node:path');
     console.log('PASS single cross-page capture and one undo', original.length, 'UTF-16 units');
     await query.fill('(?<letter>x)(9)');
     await count('1 / 1000000');
+    // A save and a print command issued after Replace All must both see
+    // the committed replacement, even if its last worker reply is delayed.
+    const saved = async (count, expected) => {
+      for (let i = 0; i < 200; i++) {
+        if (await app.evaluate(({BaseWindow}, target) => {
+          const doc = BaseWindow.getAllWindows().find(win => win.active).active;
+          return globalThis.saveCount === target && !doc.saving && !doc.dirty;
+        },count)) break;
+        await page.waitForTimeout(50);
+      }
+      assert.ok(await fs.readFile(file,'utf8') === expected, 'saved a stale version');
+    };
+    await field.fill('$2$<letter>');
+    await hold();
+    await page.evaluate(() => {
+      document.getElementById('save-file').click();
+      window.printPending = window.beginPDFExport().then(() => window.nextPDFExport())
+        .then(({html}) => html.includes('9x 9x') && !html.includes('x9 x9'), () => false)
+        .finally(() => window.finishPDFExport());
+    });
+    assert.equal(await app.evaluate(() => globalThis.saveCount), 0, 'save raced ahead of replacement');
+    await release();
+    await count('0 / 0');
+    await saved(1,original.replaceAll('x9','9x'));
+    assert.equal(await page.evaluate(() => window.printPending), true);
+    await check('9x', 7);
+    await locate('undo').click();
+    await count('1 / 1000000');
+    await check('x9', 8);
+    await locate('save-file').click();
+    await saved(2,original);
+    console.log('PASS immediate save and PDF both use the complete replacement');
+    // Undo restores the previous selection at the end of the file. Navigate
+    // back to the top before clicking the first visible line of the editor.
+    await query.press('Enter');
+    await count('2 / 1000000');
+    await page.waitForFunction(() => {
+      const editor = document.getElementById('editor');
+      return +editor.dataset.start === 0 && editor.querySelector('.find-current')?.getBoundingClientRect().width > 0;
+    });
     await hold();
     await page.locator('.monaco-editor .view-lines').click({position:{x:4, y:8}});
     await page.keyboard.insertText('USER_EDIT');

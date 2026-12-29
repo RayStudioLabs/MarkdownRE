@@ -4,9 +4,9 @@ import {readSize} from './document-source.js';
 // time spent in the worker, not disk I/O, and can interrupt a native regexp
 // even when it never returns control to the worker's event loop.
 export function startFind(FindWorker, {getText, source, width, pattern, anchor, page, replacement, preview,
-  beginReplace, current = () => true, finish, fail}, workerTimeout = 6000) {
+  beginReplace, current = () => true, finish, fail, settled}, workerTimeout = 6000) {
   const version = source?.version;
-  let length = source?.length, local, worker, transaction, cancelled = false;
+  let length = source?.length, local, worker, transaction, cancelled = false, committing = false;
   let watchdog, sent, remaining;
   const stale = () => !current() || source && (source.version !== version || source.length !== length);
   const timer = setTimeout(() => {
@@ -26,14 +26,18 @@ export function startFind(FindWorker, {getText, source, width, pattern, anchor, 
     } catch { failed(); }
   }, page || replacement ? 0 : 120);
 
-  function cancel() {
-    if (cancelled) return;
+  function retire(success) {
+    // A successful commit synchronously refreshes the search UI. The old
+    // search can be retired then, but the edit is already being published.
+    if (cancelled || committing) return;
     cancelled = true;
     clearTimeout(timer);
     clearTimeout(watchdog);
     worker?.terminate();
     transaction?.abort();
+    settled?.(success);
   }
+  function cancel() { retire(false); }
   function failed(reason = 'documentFailed') {
     if (cancelled) return;
     cancel();
@@ -72,11 +76,16 @@ export function startFind(FindWorker, {getText, source, width, pattern, anchor, 
       } else if (data.type === 'done') {
         worker.terminate();
         worker = null;
-        const result = transaction ? await transaction.commit() : data;
+        let result = data;
+        if (transaction) {
+          committing = true;
+          try { result = await transaction.commit(); }
+          finally { committing = false; }
+        }
         // A commit can synchronously notify the editor, causing refresh()
         // to retire this job. The completion still carries its new anchor.
         transaction = null;
-        cancel();
+        retire(true);
         finish(result);
       } else failed(data.message === 'Invalid read' ? 'documentFailed' : 'findTooComplex');
     } catch { failed(); }

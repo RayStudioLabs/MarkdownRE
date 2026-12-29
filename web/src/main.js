@@ -104,14 +104,24 @@ function updateFormatButtons() {
   });
 }
 $('#open-file').onclick = () => bridge('openDocument');
+// A native snapshot, PDF export or toolbar save must not overtake a
+// replacement still producing staged pages. Preserve synchronous replies
+// when neither an asynchronous replacement nor a paste is in flight.
+function afterEdits(action, failed = () => {}) {
+  const pending = find.pendingReplacement;
+  if (pending) pending.then(ok => ok ? input.afterPaste(action, failed) : failed('replacement'));
+  else input.afterPaste(action, failed);
+}
 const reloadButton = $('#reload-file');
 reloadButton.onclick = () => {
   if (reloadButton.disabled) return;
   // Keep the buffer the user is confirming stable while the native dialog
   // and disk read are pending. Native messages still reach this window.
-  $('#app').inert = true;
   reloadButton.disabled = true;
-  input.afterPaste(() => bridge('reloadDocument', {previewOnly:state.layout === 'preview' && !editorPromise}), () => {
+  afterEdits(() => {
+    $('#app').inert = true;
+    bridge('reloadDocument', {previewOnly:state.layout === 'preview' && !editorPromise});
+  }, () => {
     $('#app').inert = false;
     reloadButton.disabled = false;
   });
@@ -121,7 +131,7 @@ function splitTyping() {
 }
 $('#save-file').onclick = () => {
   splitTyping();
-  input.afterPaste(() => bridge('saveDocument'));
+  afterEdits(() => bridge('saveDocument'));
 };
 for (const command of ['undo', 'redo']) {
   $(`#${command}`).onclick = () => {
@@ -407,7 +417,7 @@ function refreshPreview(edits) {
 }
 
 setupPDFExport({getSource, getText, getBase:() => state.base, isLarge:() => state.large || !!state.source,
-  settled:input.settled});
+  settled:() => new Promise((resolve,reject) => afterEdits(resolve, () => reject(new Error(t('pdfExportFailed')))))});
 
 function applyLayout(layout) {
   const previous = state.layout;
@@ -525,11 +535,11 @@ window.receiveNative = (message) => {
   if(message.type==='layout' && !$('#app').inert) applyLayout(message.layout);
   if (message.type === 'requestContent') {
     const {action} = message;
-    input.afterPaste(() => {
+    afterEdits(() => {
       splitTyping();
       if (state.source) bridge('content', {sourceId:state.source.id, version:state.source.version, action});
       else bridge('content', {text:getText(), action});
-    }, () => bridge('content', {failed:true, action}));
+    }, reason => bridge('content', {failed:true, replacement:reason === 'replacement', action}));
   }
   if (message.type === 'requestResync' && !state.source) bridge('changed', {text:getText()});
 };

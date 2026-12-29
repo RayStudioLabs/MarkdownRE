@@ -239,6 +239,47 @@ waitFor("cancelled close") {
 queued.requestSave()
 waitFor("save after cancelling close") { !queued.isEdited }
 guard try Data(contentsOf:commandURL) == bom + Data(edited.utf8) else { fail("Cancelled close lost content") }
+// Closing freezes new input. It must wait for an earlier replacement to
+// publish its staged suffix before deciding whether there are unsaved edits.
+guard evaluate(queued, """
+    const byId = id => document.getElementById(id);
+    byId('open-find').click();
+    byId('toggle-replace').click();
+    byId('find-regex').click();
+    byId('find-query').value = '(?<topic>Middle)';
+    byId('find-query').dispatchEvent(new Event('input'));
+    byId('replace-value').value = 'Next $<topic>';
+    byId('replace-value').dispatchEvent(new Event('input'));
+    return true;
+    """) else { fail("Cannot prepare replacement") }
+func queueReplaceAll() {
+    waitFor("native replacement enabled") {
+        evaluate(queued, "return !document.getElementById('replace-all').disabled")
+    }
+    queued.web.callAsyncJavaScript("document.getElementById('replace-all').click()",
+                                   arguments:[:], in:nil, in:.page) { result in
+        if case .failure(let error) = result { fail("Queued replacement failed: \(error)") }
+    }
+}
+let replacedOnce = edited.replacingOccurrences(of: "Middle", with: "Next Middle")
+queueReplaceAll()
+var replacementClose: Bool?
+let replacementImmediate = DocumentWindow.afterEdits([queued], closing:true, deferred:{ replacementClose = $0 }) {
+    guard queued.isEdited, queued.source?.length == replacedOnce.utf16.count else { fail("Close raced ahead of replacement") }
+    return false
+}
+guard replacementImmediate == nil else { fail("Close ignored replacement") }
+waitFor("cancelled close after replacement") {
+    replacementClose == false && evaluate(queued,"return !document.getElementById('app').inert")
+}
+let replacedTwice = replacedOnce.replacingOccurrences(of: "Middle", with: "Next Middle")
+queueReplaceAll()
+queued.requestSave()
+waitFor("native save after replacement") {
+    queued.source?.length == replacedTwice.utf16.count && !queued.isEdited
+}
+guard try Data(contentsOf:commandURL) == bom + Data(replacedTwice.utf8) else { fail("Native save raced ahead of replacement") }
+print("PASS native close and immediate save await in-flight regex replacements")
 queued.window.performClose(nil)
 waitFor("asynchronous close") { !queued.ready && queued.source == nil }
 print("PASS queued native Save and Close, cancelled close, menu focus and disk cache release")

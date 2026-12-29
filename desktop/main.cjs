@@ -154,7 +154,7 @@ function snapshot(doc) {
     doc.requests.set(action, {timer, reply(message) {
       clearTimeout(timer);
       doc.requests.delete(action);
-      if (message.failed) reject(new Error(t('pasteFailed')));
+      if (message.failed) reject(new Error(t(message.replacement ? 'documentFailed' : 'pasteFailed')));
       else resolve(doc.capture(message));
     }});
     send(doc, {type:'requestContent', action});
