@@ -240,6 +240,16 @@ async function confirmClose(doc) {
     const after = await snapshot(doc);
     return !doc.dirty && after.revision === doc.revision;
   } catch (error) {
+    // A permanent cache failure must never save the stale accepted prefix.
+    // Keep retry available, and let the user explicitly abandon failed edits.
+    if (error === doc.rejectedEdit) {
+      const revision = doc.revision;
+      const choice = await dialog.showMessageBox(doc.win, {
+        type:'warning', message:localizedError(error), detail:doc.file || `${t('untitled')}.md`,
+        buttons:[t('cancel'), t('discard')], defaultId:0, cancelId:0
+      });
+      return choice.response === 1 && revision === doc.revision && error === doc.rejectedEdit;
+    }
     await errorBox(doc, error);
     return false;
   }

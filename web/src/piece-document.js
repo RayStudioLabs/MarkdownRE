@@ -1,3 +1,6 @@
+// A very long source line spans several editor rows, without extra LFs on disk.
+export const rowWidth = 1024;
+
 // The file is an append-only UTF-16 log. Logical text and undo states contain
 // only (physical start, length) pairs. Adjacent typing coalesces into one run.
 function pushPair(pieces, start, size) {
@@ -23,7 +26,7 @@ class Newlines {
   constructor() {
     this.values = new Uint32Array(1024);
     this.size = 0;
-    this.maxGap = 0;
+    this.longLines = [];
   }
   add(position) {
     if (this.size === this.values.length || (position > 0xffffffff && this.values.BYTES_PER_ELEMENT === 4)) {
@@ -32,11 +35,18 @@ class Newlines {
       bigger.set(this.values);
       this.values = bigger;
     }
-    this.maxGap = Math.max(this.maxGap, position - (this.size ? this.values[this.size-1] : -1) - 1);
+    if (position - (this.size ? this.values[this.size-1] : -1) - 1 > rowWidth) this.longLines.push(this.size);
     this.values[this.size++] = position;
   }
   scan(text, start) {
     for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) this.add(start + i);
+  }
+  sort() {
+    this.values.subarray(0, this.size).sort();
+    this.longLines.length = 0;
+    for (let i = 0; i < this.size; i++) {
+      if (this.values[i] - (i ? this.values[i-1] : -1) - 1 > rowWidth) this.longLines.push(i);
+    }
   }
   before(offset) {
     return lowerBound(this.size, i => this.values[i] >= offset);
@@ -73,10 +83,7 @@ export class PieceDocument {
     }
     this.scanned += text.length;
     if (this.ready) {
-      if (this.pieces.length > 2) {
-        this.breaks.values.subarray(0, this.breaks.size).sort();
-        this.breaks.maxGap = this.length;
-      }
+      if (this.pieces.length > 2) this.breaks.sort();
       this.reindex();
     }
   }
@@ -156,11 +163,14 @@ export class PieceDocument {
     before ??= first.rangeOffset + first.rangeLength;
     after ??= first.rangeOffset + first.text.length;
     const next = {pieces, length:this.length + delta, cursor:after};
-    const kind = group && changes.length === 1 && !first.text.includes('\n') &&
-      (!first.rangeLength && added <= 4 ? 'type' : !added && first.rangeLength <= 2 ? 'erase' : null);
+    const kind = group === 'composition' ? group : group && changes.length === 1 && !first.text.includes('\n') &&
+      (added > 0 && added <= 4 ? 'type' : !added && first.rangeLength <= 2 ? 'erase' : null);
     const previous = this.undo.at(-1);
-    const merged = kind && this.typing?.kind === kind && now - this.typing.time < 750 &&
-      previous?.after.cursor === before;
+    // The first keystroke may replace a selection. Start a new group there,
+    // then keep adjacent keys (or updates of the same IME composition) in it.
+    const merged = kind && this.typing?.kind === kind && (kind === 'composition' ||
+      (now - this.typing.time < 750 && previous?.after.cursor === before &&
+        (kind !== 'type' || !first.rangeLength)));
     if (merged) {
       this.historyCost -= previous.cost;
       previous.after = next;

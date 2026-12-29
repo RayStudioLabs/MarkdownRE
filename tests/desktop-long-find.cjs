@@ -24,6 +24,7 @@ const path = require('node:path');
       dialog.showMessageBox = async () => ({response:2});
       globalThis.operations = [];
       ipcMain.on('app-message', (_, message) => {
+        if (message.type === 'editSource') globalThis.operations.push(1);
         if (message.type === 'changed') globalThis.operations.push(message.changes?.length);
       });
     });
@@ -31,11 +32,13 @@ const path = require('node:path');
     const query = locate('find-query'), field = locate('replace-value');
     const count = expected => page.waitForFunction(expected => document.getElementById('find-count').textContent === expected, expected);
     const check = async (value, operations, edited = false) => {
-      const actual = await app.evaluate(({BaseWindow}, {value, edited}) => {
+      const actual = await app.evaluate(async ({BaseWindow}, {value, edited}) => {
         const doc = BaseWindow.getAllWindows().find(win => win.active).active;
         const expected = '# Header\n\n' + ((value + ' ').repeat(10) + '\n').repeat(100000) + '\n# Tail';
-        const text = edited ? doc.text.replace('USER_EDIT', '') : doc.text;
-        return {exact:text === expected && (!edited || doc.text.includes('USER_EDIT')), operations:globalThis.operations};
+        // The test alone reconstructs the entire document to check every character.
+        const full = await doc.source.text();
+        const text = edited ? full.replace('USER_EDIT', '') : full;
+        return {exact:text === expected && (!edited || full.includes('USER_EDIT')), operations:globalThis.operations};
       }, {value, edited});
       assert.equal(actual.exact, true, 'incorrect replacement or stale worker result');
       if (edited) assert.ok(actual.operations.every(count => count === 1), 'typing caused a full resync');
@@ -55,7 +58,7 @@ const path = require('node:path');
       const post = Worker.prototype.postMessage;
       window.replacementJobs = 0;
       Worker.prototype.postMessage = function(data, ...rest) {
-        if (data?.replacement) {
+        if (data?.replacement && data.last) {
           window.replacementJobs++;
           if (window.holdReplacement) {
             window.holdReplacement = false;

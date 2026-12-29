@@ -324,6 +324,7 @@ class DocumentSession {
     this.#failure = null;
     this.revision++;
   }
+  get rejectedEdit() { return this.#failure; }
   get dirty() {
     return !!this.#failure || this.needsResync || (this.source ? this.source.dirty : this.text !== this.savedText);
   }

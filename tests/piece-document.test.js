@@ -100,3 +100,14 @@ test('source writes are versioned and retryable, old range replies never overwri
   assert.equal(sent[3].append,'');
   assert.equal(sent[3].promote,undefined);
 });
+
+test('typing over a selection and successive IME candidates each undo as one gesture', () => {
+  const {book, verify} = fixture('abc');
+  verify('x', book.change([edit(0,3,'x')], {group:true,now:0}));
+  verify('xy', book.change([edit(1,0,'y')], {group:true,now:1}));
+  verify('xyn', book.change([edit(2,0,'n')], {group:'composition',now:2}));
+  verify('xyni', book.change([edit(2,1,'ni')], {group:'composition',now:500}));
+  verify('xy你', book.change([edit(2,2,'你')], {group:'composition',now:2200}));
+  verify('xy',book.history('undo').change);
+  verify('abc',book.history('undo').change);
+});

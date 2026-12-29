@@ -113,7 +113,13 @@ reloadButton.onclick = () => {
   reloadButton.disabled = true;
   bridge('reloadDocument', {previewOnly:state.layout === 'preview' && !editorPromise});
 };
-$('#save-file').onclick = () => bridge('saveDocument');
+function splitTyping() {
+  if (state.source) state.source.book.typing = null;
+}
+$('#save-file').onclick = () => {
+  splitTyping();
+  bridge('saveDocument');
+};
 for (const command of ['undo', 'redo']) {
   $(`#${command}`).onclick = () => {
     if (!editor) return;
@@ -202,8 +208,9 @@ function diskError(error) {
   $('#source-retry').disabled = !!state.source?.error && !state.source.canRetry;
   $('#save-file').disabled = !!state.source?.error;
   editor?.updateOptions({readOnly:!!state.source?.error || !!paged?.busy});
-  if (!error && paged) {
-    paged.reloadAt(paged.head);
+  if (!error) {
+    if (paged) paged.reloadAt(paged.head);
+    else if (!editor && state.layout !== 'preview') ensureEditor().catch(() => {});
     refreshPreview();
   }
 }
@@ -211,10 +218,7 @@ $('#source-retry').onclick = () => {
   if (state.source?.error) {
     $('#source-retry').disabled = true;
     state.source.retry();
-  } else {
-    diskError(null);
-    if (!editor && state.layout !== 'preview') ensureEditor().catch(() => {});
-  }
+  } else diskError(null);
 };
 function makeDraft(text) {
   const source = documentSource({id:'edit-' + Date.now() + '-' + ++draftNumber, length:text.length, promote:true},
@@ -336,12 +340,14 @@ function releaseSource() {
   $('#source-failure').hidden = true;
   $('#save-file').disabled = false;
 }
+function disposeEditor() {
+  if (!editor) return;
+  editor.dispose();
+  editor = editorPromise = null;
+}
 function setDiskSource(metadata) {
   releaseSource();
-  if (editor) {
-    editor.dispose();
-    editor = editorPromise = null;
-  }
+  disposeEditor();
   state.source = documentSource(metadata, bridge, () => t('documentFailed'), diskError);
   state.text = '';
   setSize(metadata.length, true);
@@ -350,7 +356,9 @@ function setDiskSource(metadata) {
 function setSource(text, preserveSelection = false) {
   releaseSource();
   delete $('#preview').dataset.source;
-  setSize(text.length, isLargeText(text));
+  const large = isLargeText(text);
+  if (large) disposeEditor();
+  setSize(text.length, large);
   if (editor) editorModule.updateEditorSize(editor, state.large);
   if (!editor) { state.text = text; return; }
   const selection = preserveSelection && editor.getSelection(), scrollTop = editor.getScrollTop();
@@ -440,6 +448,7 @@ window.finishPDFExport = () => document.querySelector('#pdf-export-root')?.remov
 function applyLayout(layout) {
   const previous = state.layout;
   state.layout=layout;
+  if (previous !== layout && !window.desktopBridge) bridge('editorActive', {active:layout !== 'preview'});
   if (layout === 'editor' && previous !== 'editor') {
     preview.hide();
     outline.rebuild(null);
@@ -495,8 +504,9 @@ window.receiveNative = (message) => {
     state.source?.receive(message);
     return;
   }
-  if ((message.type === 'sourceSaved' || message.type === 'documentBase') && state.source && message.sourceId === state.source.id) {
-    state.source.book.typing = null;
+  if ((message.type === 'sourceSaved' || message.type === 'documentBase') && state.source &&
+      message.sourceId === state.source.id && message.version === state.source.version) {
+    splitTyping();
   }
   if(message.type==='tabs') tabs.update(message);
   if(message.type==='tabTarget') tabs.highlight(message.show);
@@ -526,6 +536,7 @@ window.receiveNative = (message) => {
     } else if (typeof message.text === 'string') {
       if (state.source || getText() !== message.text) {
         setSource(message.text, true);
+        if (!editor && state.layout !== 'preview') ensureEditor().catch(() => {});
         find.contentChanged();
       }
       refreshPreview();
@@ -544,6 +555,7 @@ window.receiveNative = (message) => {
   if(message.type==='theme') applyTheme(message.theme);
   if(message.type==='layout' && !$('#app').inert) applyLayout(message.layout);
   if (message.type === 'requestContent') {
+    splitTyping();
     if (state.source) bridge('content', {sourceId:state.source.id, version:state.source.version, action:message.action});
     else bridge('content', {text:getText(), action:message.action});
   }

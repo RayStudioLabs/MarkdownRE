@@ -46,7 +46,7 @@ func pasteAndSave(_ doc: DocumentWindow, _ addition: String, expected: String, s
         document.querySelector('#save-file').click();
         return true;
         """, text: addition) else { fail("Paste and save did not run") }
-    waitFor("native save") { doc.savedText == expected && !doc.window.isDocumentEdited }
+    waitFor("native save") { doc.source?.length == expected.utf16.count && !doc.isEdited && !doc.window.isDocumentEdited }
     let milliseconds = Int(-start.timeIntervalSinceNow * 1000)
     guard let saved = doc.url, try Data(contentsOf:saved) == bom + Data(expected.utf8) else { fail("Saved bytes differ") }
     print("WKWebView \(split ? "split" : "editor") paste + immediate save, \(addition.utf16.count) UTF-16 units, \(milliseconds) ms")
@@ -82,11 +82,16 @@ try pasteAndSave(doc, source, expected: source)
 try pasteAndSave(doc, " ✅", expected: edited)
 for (command, expected) in [("undo", source), ("undo", ""), ("redo", source), ("redo", edited)] {
     doc.send(["type":"edit", "command":command])
-    waitFor(command) { doc.text == expected && doc.window.isDocumentEdited == (expected != edited) }
+    waitFor(command) {
+        doc.source?.length == expected.utf16.count && doc.window.isDocumentEdited == (expected != edited) &&
+        evaluate(doc, "return !!document.querySelector('#editor[data-source=disk]:not([aria-busy])')")
+    }
+    guard doc.text == expected else { fail("History content differs") }
 }
 doc.send(["type":"layout", "layout":"preview"])
 checkHeading(doc, "First")
 doc.window.performClose(nil)
+waitFor("window close") { !doc.ready && doc.source == nil }
 
 let reopened = try DocumentWindow(server: server, url: file)
 waitFor("document reopen") { reopened.ready && reopened.loadingView.isHidden }
@@ -131,11 +136,16 @@ guard reopened.source != nil, reopened.save(), reopened.source != nil,
 guard evaluate(reopened, "document.querySelector('#find-close').click(); return true") else { fail("Cannot finish search") }
 reopened.send(["type":"layout", "layout":"editor"])
 waitFor("editing the disk snapshot") {
-    reopened.source == nil && evaluate(reopened, "return !!document.querySelector('.monaco-editor textarea') && !document.querySelector('#preview').dataset.source")
+    reopened.source != nil && evaluate(reopened, """
+        const editor = document.querySelector('#editor[data-source=disk]:not([aria-busy])');
+        return !!editor?.querySelector('.monaco-editor textarea') && +editor.dataset.modelUnits <= 131072 &&
+            +editor.dataset.lines === 100001 && document.querySelector('#preview').dataset.source === 'disk';
+        """)
 }
 guard reopened.text == refreshed else { fail("Incomplete content on reopen") }
 try pasteAndSave(reopened, "📝 ", expected: "📝 " + refreshed)
 reopened.window.performClose(nil)
+waitFor("window close") { !reopened.ready && reopened.source == nil }
 
 // Paste into an empty split view with the preview active. Issue the next
 // change before the first preview has necessarily finished indexing.
@@ -157,4 +167,50 @@ waitFor("live split preview") {
 }
 checkHeading(split, "Last")
 split.window.performClose(nil)
+waitFor("window close") { !split.ready && split.source == nil }
 print("PASS WKWebView 100,000 lines in editor and split view, undo/redo, byte-exact saves, disk reopen, bounded navigation, find and edit")
+
+// Queue a real paste, then invoke the native menu path *before WebKit has
+// returned*. The host must observe the edit even if it currently looks clean.
+let commandURL = file.deletingLastPathComponent().appendingPathComponent("pending.md")
+try bom.write(to: commandURL)
+let queued = try DocumentWindow(server: server, url: commandURL)
+waitFor("menu test startup") { queued.ready && queued.loadingView.isHidden }
+queued.send(["type":"layout", "layout":"editor"])
+waitFor("menu test editor") { evaluate(queued, "return !!document.querySelector('.monaco-editor textarea')") }
+func queuePaste(_ text: String) {
+    queued.web.callAsyncJavaScript("""
+        const input = document.querySelector('.monaco-editor textarea');
+        input.focus();
+        const data = new DataTransfer();
+        data.setData('text/plain', text);
+        input.dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true}));
+        """, arguments:["text":text], in:nil, in:.page) { result in
+        if case .failure(let error) = result { fail("Queued paste failed: \(error)") }
+    }
+}
+queuePaste(source)
+queued.requestSave()
+waitFor("native menu after large paste") {
+    queued.source?.length == source.utf16.count && !queued.isEdited
+}
+guard try Data(contentsOf:commandURL) == bom + Data(source.utf8) else { fail("Native menu saved stale content") }
+guard queued.handlesEdit("undo") && queued.handlesEdit("selectAll") else { fail("Paged editor does not own native menu actions") }
+// Simulate cancelling a close after inspecting the pending edit. No system
+// dialog, clipboard access or on-screen window is needed for this check.
+queuePaste(" ✅")
+var closureResult: Bool?
+let immediate = DocumentWindow.afterEdits([queued], closing:true, deferred:{ closureResult = $0 }) {
+    guard queued.isEdited, queued.source?.length == edited.utf16.count else { fail("Close missed pending input") }
+    return false
+}
+guard immediate == nil else { fail("Native close skipped the editor") }
+waitFor("cancelled close") {
+    closureResult == false && evaluate(queued,"return !document.getElementById('app').inert")
+}
+queued.requestSave()
+waitFor("save after cancelling close") { !queued.isEdited }
+guard try Data(contentsOf:commandURL) == bom + Data(edited.utf8) else { fail("Cancelled close lost content") }
+queued.window.performClose(nil)
+waitFor("asynchronous close") { !queued.ready && queued.source == nil }
+print("PASS queued native Save and Close, cancelled close, menu focus and disk cache release")

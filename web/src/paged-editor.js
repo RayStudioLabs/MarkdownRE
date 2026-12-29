@@ -1,4 +1,4 @@
-import {EditorRows, EditorWindow, windowRows, windowUnits} from './editor-rows.js';
+import {EditorRows, windowRows, windowUnits} from './editor-rows.js';
 
 const clamp = (x, low, high) => Math.max(low, Math.min(x, high));
 const lowSurrogate = c => c >= 0xdc00 && c <= 0xdfff;
@@ -41,8 +41,15 @@ export class PagedEditor {
       this.selectionChanged(e);
     }));
     this.disposables.push(editor.onDidLayoutChange(() => this.schedule()));
-    this.disposables.push(editor.onDidCompositionStart(() => { this.composing = true; }));
-    this.disposables.push(editor.onDidCompositionEnd(() => { this.composing = false; this.schedule(); }));
+    this.disposables.push(editor.onDidCompositionStart(() => {
+      this.composing = true;
+      this.book.typing = null;
+    }));
+    this.disposables.push(editor.onDidCompositionEnd(() => {
+      this.composing = false;
+      this.book.typing = null;
+      this.schedule();
+    }));
   }
   get height() { return this.module.lineHeight(this.editor); }
   get selection() { return [Math.min(this.anchor,this.head), Math.max(this.anchor,this.head)]; }
@@ -122,6 +129,8 @@ export class PagedEditor {
       const left = editor.getScrollLeft();
       this.removeZones();
       this.window = window;
+      this.needsReflow = false;
+      this.readFailed = false;
       if (reset) this.module.setEditorText(editor, window.text);
       this.module.pagedOptions(editor, n => {
         const row = this.window.first + n - 1;
@@ -154,16 +163,16 @@ export class PagedEditor {
     if (this.installing || this.disposed || this.frame || !this.window || this.composing) return;
     const update = () => {
       this.frame = 0;
-      if (!this.ready || this.installing || this.composing) return;
+      if (!this.ready || this.installing || this.composing || this.moving || this.source.error) return;
       const visible = Math.max(1, Math.ceil(this.editor.getLayoutInfo().height / this.height));
       const top = this.topRow;
       const {first, last} = this.window;
       const margin = Math.min(96, Math.max(0, Math.floor((last - first - visible) / 4)));
-      if ((top < first + margin && first > 0) ||
+      if (this.needsReflow || (top < first + margin && first > 0) ||
           (top + visible > last - margin && last + 1 < this.rows.count)) {
         const row = Math.min(this.rows.count - 1, top + Math.floor(visible / 2));
         const area = this.rows.plan(row);
-        if (area.first !== first || area.last !== last) this.load(area, null);
+        if (this.needsReflow || area.first !== first || area.last !== last) this.load(area, null);
       }
     };
     if (document.hidden) { this.frame = -1; queueMicrotask(update); }
@@ -172,7 +181,8 @@ export class PagedEditor {
   async load(area, top, current = () => true) {
     const request = ++this.request, version = this.source.version;
     const moving = top == null;
-    if (!moving) this.loading(true);
+    if (moving) this.moving = request;
+    else this.loading(true);
     try {
       const raw = await this.rows.read(this.source, area);
       if (this.disposed || request !== this.request || version !== this.source.version || !current()) return false;
@@ -181,10 +191,18 @@ export class PagedEditor {
       return true;
     } catch (error) {
       if (this.disposed || request !== this.request || version !== this.source.version) return false;
+      // The history or replacement may already have changed the disk view.
+      // Never translate input through the last successfully displayed page.
+      this.readFailed = true;
+      this.loading(true);
       this.failed(error);
       return false;
     } finally {
-      if (!this.disposed && request === this.request && !moving && this.busy) this.loading(false);
+      if (this.moving === request) {
+        this.moving = null;
+        if (!this.readFailed) this.schedule();
+      }
+      if (!this.disposed && request === this.request && !moving && this.busy && !this.readFailed) this.loading(false);
     }
   }
   async reveal(start, end, current = () => true, anchor = start) {
@@ -232,42 +250,37 @@ export class PagedEditor {
     if (!edits.length) return;
     const first = edits.at(-1);
     const after = first.rangeOffset + first.text.length;
-    const oldLength = this.book.length;
-    this.source.change(edits, {group:a === b && !this.composing, before:b, after});
+    const group = this.composing ? 'composition' : a === b || (first.rangeOffset === a && first.rangeLength === b-a);
+    this.source.change(edits, {group, before:b, after});
     this.request++;
     this.rows = new EditorRows(this.book);
     this.anchor = this.head = after;
     const size = this.model.getValueLength(), count = this.model.getLineCount();
-    const firstRow = this.rows.row(previous.start);
-    const lastRow = firstRow + count - 1;
-    const reload = remoteSelection || previous.cuts.length || this.rows.cuts.length ||
-      previous.start + size !== previous.end + this.book.length - oldLength ||
-      size > windowUnits || count > windowRows + 64;
-    if (reload) {
-      // setValue from inside a model event would interrupt Monaco's own
-      // cursor update. Defer until it has delivered the complete event.
-      const version = this.source.version;
-      this.loading(true);
-      queueMicrotask(() => {
-        if (this.disposed || this.source.version !== version) return;
-        this.anchor = this.head = after;
-        this.reloadAt(after);
-      });
-    } else {
-      const changedRows = lastRow !== previous.last;
-      previous.last = lastRow;
-      previous.end = previous.start + size;
-      if (changedRows) {
-        const top = this.editor.getScrollTop();
-        this.installing = true;
-        try {
-          this.layoutZones();
-          this.editor.setScrollTop(top, 1);
-        } finally { this.installing = false; }
-      }
-      this.annotate();
-      this.schedule();
+    // Keep the actual separators in their post-edit positions until the next
+    // projection arrives. Synchronous input bursts and IME composition cannot
+    // tolerate a read-only gap, even when a long line gains a visual row.
+    const hadSeparators = previous.cuts.length > 0;
+    previous.shift(event.changes);
+    if (remoteSelection) {
+      previous.start = Math.min(a, previous.start);
+      previous.first = this.rows.row(previous.start);
     }
+    previous.end = previous.start + size - previous.cuts.length;
+    const last = previous.first + count - 1;
+    const newSeparators = this.rows.row(previous.end) - previous.first >= count;
+    this.needsReflow ||= remoteSelection || hadSeparators || newSeparators ||
+      size > windowUnits || count > windowRows + 64;
+    if (last !== previous.last || remoteSelection) {
+      previous.last = last;
+      const top = remoteSelection ? this.center(after) : this.editor.getScrollTop();
+      this.installing = true;
+      try {
+        this.layoutZones();
+        this.editor.setScrollTop(top, 1);
+      } finally { this.installing = false; }
+    }
+    this.annotate();
+    this.schedule();
     this.changed(edits);
   }
   reloadAt(cursor, supplied) {
@@ -368,6 +381,14 @@ export class PagedEditor {
       return true;
     }
     if (a === b && !command && (key === 'Backspace' || key === 'Delete')) {
+      // A visual continuation has two caret positions for one source offset.
+      // Skip its separator before Monaco erases the adjacent real character.
+      if (this.window.cuts.length) {
+        const local = this.model.getOffsetAt(this.editor.getPosition());
+        const forward = key === 'Delete';
+        if (this.window.separators.includes(forward ? local : local - 1))
+          this.editor.setPosition(this.model.getPositionAt(local + (forward ? 1 : -1)));
+      }
       if (key === 'Backspace' && a && a === this.window.start && !this.rows.continuation(this.window.first)) return this.replace(a-1,a,'');
       if (key === 'Delete' && a < this.book.length && a === this.window.end && !this.rows.continuation(this.window.last+1)) return this.replace(a,a+1,'');
     }

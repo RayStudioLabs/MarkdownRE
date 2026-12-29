@@ -36,6 +36,7 @@ function fixture() {
       dialog.showMessageBox = async () => ({response:2});
       globalThis.edits = [];
       ipcMain.on('app-message', (_event, message) => {
+        if (message.type === 'editSource') globalThis.edits.push([null, message.append.length]);
         if (message.type === 'changed') globalThis.edits.push([message.text?.length ?? null, message.changes?.[0]?.text.length ?? null]);
       });
     });
@@ -63,11 +64,17 @@ function fixture() {
       return Math.round(performance.now() - start);
     }, text);
     await page.locator('#large-document').waitFor();
+    const bounded = () => page.waitForFunction(() => {
+      const el = document.getElementById('editor');
+      return el.dataset.source === 'disk' && +el.dataset.lines === 100000 && +el.dataset.modelUnits <= 131072 && !el.hasAttribute('aria-busy');
+    });
+    await bounded();
     assert.equal(await preview.locator('*').count(), 0);
     await page.locator('#undo').click();
     await page.locator('#large-document').waitFor({state:'hidden'});
     await page.locator('#redo').click();
     await page.locator('#large-document').waitFor();
+    await bounded();
     // An IME may emit several edits before the next view update. Test both
     // combined text input and subsequent line changes before saving.
     await page.keyboard.insertText('Burst中文😀');
@@ -81,6 +88,7 @@ function fixture() {
     assert.equal((await fs.stat(file)).size, bytes, 'immediate save must include the last edit');
     assert.ok((await fs.readFile(file, 'utf8')) === expected, 'saved contents changed');
     const edits = await application.evaluate(() => globalThis.edits);
+    assert.deepEqual(edits.slice(0,3), [[null, text.length], [null,0], [null,0]], 'once-only paste and metadata-only undo/redo');
     assert.ok(edits.every(([full]) => full === null), 'queued changes should not trigger full resynchronization ' + JSON.stringify(edits));
     assert.deepEqual(edits.at(-1), [null, 1], 'typing should transfer one character, not the whole document');
     console.log('Paste to two animation frames', {lines:100000, bytes, ms, rendererMiB:await memory(), before});
@@ -156,7 +164,7 @@ function fixture() {
   } catch (error) {
     console.error(errors, await page.evaluate(() => {
       const el = document.getElementById('preview');
-      return {layout:document.getElementById('workspace').dataset.layout, focus:document.activeElement.className,
+      return {editor:{...document.querySelector('#editor').dataset}, failure:document.getElementById('source-message').textContent, layout:document.getElementById('workspace').dataset.layout, focus:document.activeElement.className,
         busy:el.getAttribute('aria-busy'), preview:el.textContent.slice(0, 120), tail:el.textContent.slice(-120),
         position:[el.scrollTop, el.scrollHeight], pages:[...el.querySelectorAll('[data-page]')].map(p => p.dataset.page)};
     }).catch(() => 'renderer unavailable'));
