@@ -29,6 +29,14 @@ async function check(engine) {
     const tabs = page.locator('.tab-select'), tip = page.locator('#tab-tip');
     assert.equal(await tabs.count(),6);
     assert.equal((await tabs.first().boundingBox()).y,0);
+    await page.evaluate(items => window.receiveNative({type:'tabs', items, active:'5', pending:true}),items);
+    assert.equal(await page.locator('#tab-bar').isVisible(),true);
+    assert.equal(await tabs.last().getAttribute('aria-selected'),'true');
+    assert.equal(await page.locator('#workspace').evaluate(el=>el.inert && getComputedStyle(el).opacity==='0'),true);
+    assert.equal(await page.locator('#toolbar').evaluate(el=>el.inert),true);
+    await page.evaluate(items => window.receiveNative({type:'tabs',items,active:'0'}),items);
+    assert.equal(await page.locator('#workspace').evaluate(el=>!el.inert && getComputedStyle(el).opacity==='1'),true);
+    assert.equal(await page.locator('#toolbar').evaluate(el=>el.inert),false);
     await tabs.nth(1).hover();
     await tip.waitFor();
     assert.equal(await tip.textContent(), name);

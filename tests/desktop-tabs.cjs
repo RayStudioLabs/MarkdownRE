@@ -16,7 +16,8 @@ const path = require('node:path');
   });
   try {
     const current = async () => app.evaluate(({BaseWindow})=>BaseWindow.getAllWindows().map(win=>({
-      id:win.id, bounds:win.getContentBounds(), active:win.active?.id, ids:win.tabs.map(doc=>doc.id)
+      id:win.id, bounds:win.getContentBounds(), active:win.active?.id, displayed:win.displayed?.id,
+      ids:win.tabs.map(doc=>doc.id)
     })));
     const waitFor = async predicate => {
       for (let i=0;i<120;i++) {
@@ -102,14 +103,35 @@ const path = require('node:path');
     assert.deepEqual((await current())[0].ids,[b,c]);
     await page.waitForSelector('.document-tab.active.dirty');
     await drop(false,target.bounds.x+200,target.bounds.y+150);
-    await waitFor(w=>w.length===2);
+    const split = await waitFor(w=>w.length===2);
+    // The menu's own window takes precedence over the most recent one. Check
+    // the instant after the click, before the new renderer can become ready.
+    const extra = app.waitForEvent('window');
+    const creating = await app.evaluate(({BaseWindow,Menu},id)=>{
+      const win = BaseWindow.getAllWindows().find(win=>win.active.id===id);
+      Menu.getApplicationMenu().getMenuItemById('newDocument').click(undefined,win);
+      return {ids:BaseWindow.getAllWindows().map(w=>w.id), selected:win.active.id,
+        visible:win.displayed.id, count:win.tabs.length, ready:win.active.ready};
+    },b);
+    assert.deepEqual(creating.ids.sort(),split.map(w=>w.id).sort());
+    assert.equal(creating.count,2);
+    assert.notEqual(creating.selected,b);
+    assert.equal(creating.visible,b);
+    assert.equal(creating.ready,false);
+    const extraPage = await extra;
+    await extraPage.waitForSelector('.document-tab:nth-child(2).active');
+    await waitFor(w=>w.length===2 && w.some(v=>v.id===target.id && v.displayed===creating.selected));
+    await extraPage.locator('.document-tab.active .tab-close').click();
+    await waitFor(w=>w.length===2 && w.some(v=>v.id===target.id && v.displayed===b && v.ids.length===1));
+    await app.evaluate(({Menu},id)=>Menu.getApplicationMenu().getMenuItemById('window-'+id).click(),c);
+    await page.waitForSelector('.document-tab.active.dirty');
     const opened = app.waitForEvent('window');
     await app.evaluate(({BaseWindow,Menu},id)=>{
       BaseWindow.getAllWindows().find(win=>win.active.id===id).setBounds({x:180,y:60,width:600,height:440});
       Menu.getApplicationMenu().getMenuItemById('newDocument').click();
     },c);
     await (await opened).waitForSelector('.document-tab:nth-child(2).active');
-    const pair = (await waitFor(w=>w.some(v=>v.ids.length===2))).find(win=>win.ids.includes(c));
+    const pair = (await waitFor(w=>w.some(v=>v.ids.length===2 && v.displayed===v.active))).find(win=>win.ids.includes(c));
     assert.equal(pair.ids.length,2);
     await app.evaluate(({Menu},id)=>Menu.getApplicationMenu().getMenuItemById('window-'+id).click(),c);
     await page.waitForSelector('.document-tab:first-child.active.dirty');
@@ -118,7 +140,7 @@ const path = require('node:path');
     assert.deepEqual(merged.ids,[b,...pair.ids]);
     assert.equal(merged.active,c);
     assert.match(await page.locator('.view-lines').innerText(),/retained/);
-    console.log('PASS: no startup document, file picker adds tabs in place, background close, tab split, cross-window drop, most recent window and whole-window merge preserve edits');
+    console.log('PASS: New in menu window and most recent window, continuous tab strip, in-place open, split, close and merge preserve edits');
   } finally {
     await app.evaluate(({dialog})=>{dialog.showMessageBox=async()=>({response:2});}).catch(()=>{});
     await app.close();

@@ -425,6 +425,9 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
                           styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
     private(set) var tabs: [DocumentWindow] = []
     private(set) weak var selected: DocumentWindow?
+    // Selection changes immediately. While a new WebView starts, the last
+    // painted view keeps the tab strip in place and masks its old document.
+    private(set) weak var displayed: DocumentWindow?
     weak var owner: AppDelegate?
     private var moveTimer: Timer?
 
@@ -451,14 +454,26 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         guard tabs.contains(doc) else { return }
         if selected !== doc {
             selected?.showRequested = false
-            selected?.container.isHidden = true
             selected = doc
-            doc.container.isHidden = false
-            window.makeFirstResponder(doc.web)
+            if doc.hasFrame || displayed?.hasFrame != true {
+                display(doc)
+            } else {
+                window.makeFirstResponder(nil)
+            }
         }
         owner?.lastGroup = self
         owner?.updateEditTargets()
         refresh()
+    }
+
+    fileprivate func display(_ doc: DocumentWindow) {
+        guard selected === doc else { return }
+        if displayed !== doc {
+            displayed?.container.isHidden = true
+            displayed = doc
+            doc.container.isHidden = false
+        }
+        window.makeFirstResponder(doc.web)
     }
 
     func refresh() {
@@ -467,13 +482,19 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         window.isDocumentEdited = current.isEdited
         window.representedURL = current.url
         let items: [[String: Any]] = tabs.map { ["id":$0.tabID, "name":$0.name, "dirty":$0.isEdited] }
-        current.send(["type":"tabs", "items":items, "active":current.tabID])
+        var message: [String:Any] = ["type":"tabs", "items":items, "active":current.tabID]
+        current.send(message)
+        if let displayed, displayed !== current {
+            message["pending"] = true
+            displayed.send(message)
+        }
     }
 
     private func remove(_ docs: [DocumentWindow]) {
         let index = tabs.firstIndex(of: docs[0])!
         for doc in docs {
             doc.showRequested = false
+            if displayed === doc { displayed = nil }
             doc.container.removeFromSuperview()
         }
         tabs.removeAll { docs.contains($0) }
@@ -481,6 +502,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
             selected = nil
             window.close()
         } else if let current = selected, tabs.contains(current) {
+            if displayed == nil { display(current) }
             refresh()
         } else {
             tabs[min(index,tabs.count - 1)].show()
@@ -600,6 +622,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         highlight(nil)
         moveTimer?.invalidate()
         selected = nil
+        displayed = nil
         tabs.forEach { $0.dispose() }
         tabs.removeAll()
     }
@@ -733,6 +756,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private var format = DocumentDecoder(header: Data())
     private var revision: DocumentRevision?
     var ready = false
+    fileprivate var hasFrame: Bool { loadingView.isHidden || loadingView.layer?.contents != nil }
     fileprivate var showRequested = false
     var closed: (() -> Void)?
     private var pdfExporter: PDFExporter?
@@ -865,11 +889,21 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         group.select(self)
         showRequested = true
         if window.isMiniaturized { window.deminiaturize(nil) }
-        if loadingView.isHidden { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true) }
+        if hasFrame && !window.isKeyWindow { bringForward() }
+    }
+    private func bringForward() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps:true)
+    }
+    private func presentFrame() {
+        guard showRequested, group.selected === self else { return }
+        if group.displayed !== self { group.display(self) }
+        // A late WebKit callback must not raise a window the user has left.
+        if !window.isVisible && !window.isMiniaturized { bringForward() }
     }
     private func reveal() {
         loadingView.isHidden = true
-        if showRequested { show() }
+        presentFrame()
     }
     private func showPreparedContent() {
         guard showRequested else { reveal(); return }
@@ -886,8 +920,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             // WebKit commits its view to the newly visible window.
             self.loadingView.layer?.contents = cgImage
             self.loadingView.layer?.contentsGravity = .resize
-            self.window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            self.presentFrame()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 self?.loadingView.isHidden = true
                 self?.loadingView.layer?.contents = nil
@@ -1061,7 +1094,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         switch type {
         case "ready": ready = true; loadIntoWeb(); if group.selected === self { group.refresh() }
         case "tab":
-            guard group.selected === self, let id = data["id"] as? String,
+            guard group.displayed === self, let id = data["id"] as? String,
                   let doc = group.tabs.first(where: { $0.tabID == id }) else { return }
             switch data["action"] as? String {
             case "select": doc.show()
@@ -1525,7 +1558,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private func finishOpen(_ url: URL?, prepared: Result<DocumentSource, Error>?) {
         do {
-            let target = active?.group ?? lastGroup.flatMap { $0.tabs.isEmpty ? nil : $0 }
+            let target = [NSApp.keyWindow?.delegate as? DocumentGroup,
+                          NSApp.mainWindow?.delegate as? DocumentGroup, lastGroup]
+                .compactMap { $0 }.first { $0.owner === self && !$0.tabs.isEmpty }
                 ?? windows.last(where: { !$0.group.tabs.isEmpty })?.group
             let doc = try DocumentWindow(server:server,url:url,group:target ?? DocumentGroup(),prepared:prepared?.get())
             track(doc)

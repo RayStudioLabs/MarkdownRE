@@ -54,8 +54,16 @@ export function setupTabs(bridge, t) {
     }
   }
 
-  function update({items, active:current}) {
+  function update({items, active:current, pending = false}) {
     bar.hidden = false;
+    // This view can lend its tab strip to a new, still loading document.
+    // Keep the old editor's layout and scroll position, but never edit it.
+    if (bar.classList.contains('pending') !== pending) {
+      bar.classList.toggle('pending', pending);
+      for (let sibling = bar.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+        sibling.inert = pending;
+      }
+    }
     const previous = new Map(Array.from(list.children, tab => [tab.dataset.id, tab]));
     let selected;
     items.forEach(({id, name, dirty}, index) => {

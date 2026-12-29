@@ -18,15 +18,18 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
     const dirty = doc.dirty;
     win.setTitle(`${dirty ? '● ' : ''}${name(doc)} — MarkdownRE`);
     win.setDocumentEdited(dirty);
-    send(doc, {
+    const message = {
       type:'tabs', active:String(doc.id),
       items:win.tabs.map(tab => ({id:String(tab.id), name:name(tab), dirty:tab.dirty}))
-    });
+    };
+    send(doc, message);
+    if (win.displayed && win.displayed !== doc) send(win.displayed, {...message, pending:true});
   }
 
   function resize(win) {
     const [width,height] = win.getContentSize();
     (win.active?.view || win.startView)?.setBounds({x:0,y:0,width,height});
+    if (win.displayed && win.displayed !== win.active) win.displayed.view.setBounds({x:0,y:0,width,height});
   }
 
   function closeStartPage(win) {
@@ -39,35 +42,47 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
 
   function activate(doc) {
     const {win,view} = doc;
-    if (win.active !== doc) {
-      if (win.active) win.contentView.removeChildView(win.active.view);
+    win.active = doc;
+    // The old renderer paints the new tab strip until the new renderer
+    // has its own toolbar. A late displayReady cannot change selection.
+    if (win.displayed !== doc && (doc.painted || !win.displayed?.painted)) {
+      if (win.displayed) win.contentView.removeChildView(win.displayed.view);
       closeStartPage(win);
-      win.active = doc;
+      win.displayed = doc;
       win.contentView.addChildView(view);
     }
     resize(win);
     refresh(win);
     if (win.isFocused()) {
-      view.webContents.focus();
+      if (win.displayed === doc) view.webContents.focus();
       updateChecks(win);
     }
+  }
+
+  function displayReady(doc) {
+    doc.painted = true;
+    if (doc.win.active === doc && doc.win.displayed !== doc) activate(doc);
   }
 
   function focus(doc) {
     activate(doc);
     if (doc.win.isMinimized()) doc.win.restore();
-    doc.win.show();
-    doc.win.focus();
-    doc.view.webContents.focus();
+    if (!doc.win.isVisible()) doc.win.show();
+    if (!doc.win.isFocused()) doc.win.focus();
   }
 
   function remove(win, tabs) {
     const index = win.tabs.indexOf(win.active);
     win.tabs = win.tabs.filter(tab => !tabs.includes(tab));
+    if (tabs.includes(win.displayed)) {
+      win.contentView.removeChildView(win.displayed.view);
+      win.displayed = null;
+    }
     if (tabs.includes(win.active)) {
-      win.contentView.removeChildView(win.active.view);
       win.active = null;
       if (win.tabs.length) activate(win.tabs[Math.min(index,win.tabs.length-1)]);
+    } else if (!win.displayed && win.active) {
+      activate(win.active);
     } else refresh(win);
   }
 
@@ -126,7 +141,7 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
     });
     win.tabs = [];
     remember(win);
-    win.on('focus', () => { remember(win); updateChecks(win); (win.active?.view || win.startView)?.webContents.focus(); });
+    win.on('focus', () => { remember(win); updateChecks(win); (win.displayed?.view || win.startView)?.webContents.focus(); });
     win.on('resize', () => resize(win));
     win.on('close', event => {
       event.preventDefault();
@@ -158,7 +173,7 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
 
   function handle(sender, {action,id,all,x,y}) {
     const source = sender.win;
-    if (source.active !== sender || source.closing) return;
+    if (source.displayed !== sender || source.closing) return;
     const tab = source.tabs.find(doc => String(doc.id) === id);
     if (action === 'select' && tab) focus(tab);
     if (action === 'close' && tab) void close(source,[tab]);
@@ -176,7 +191,7 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
     highlight(null);
     drag = null;
     if (action === 'cancel' || !Number.isFinite(x) || !Number.isFinite(y)) return;
-    const active = session.all ? sender : session.tab;
+    const active = session.all ? source.active : session.tab;
     if (!source.tabs.includes(active)) return;
 
     let target = targetAt(source,x,y,false);
@@ -211,7 +226,7 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
     activate(doc);
   }
 
-  return {add, attachStartPage, focus, refresh, handle, last:() => recent[0], close:doc => close(doc.win,[doc])};
+  return {add, attachStartPage, displayReady, focus, refresh, handle, last:() => recent[0], close:doc => close(doc.win,[doc])};
 }
 
 module.exports = {createTabManager};

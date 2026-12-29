@@ -403,12 +403,18 @@ for iteration in 0..<5 {
 }
 print("Window lifecycle: 5 close operations completed without a crash or retained documents")
 
-// Open through the application entry point, including a second open before
-// the first WebView has finished loading.
-testDelegate.open(nil)
-testDelegate.open(nil)
-let firstTab = testDelegate.windows[0]
-let secondTab = testDelegate.windows[1]
+// Exercise the File menu both before and after the first WebView has painted.
+func newFromMenu() -> DocumentWindow {
+    let item = testApp.mainMenu!.items.compactMap(\.submenu).flatMap(\.items)
+        .first { $0.action == #selector(AppDelegate.newDocument(_:)) }!
+    precondition(item.keyEquivalent == "n" && item.keyEquivalentModifierMask == .command)
+    let count = testDelegate.windows.count
+    precondition(testApp.sendAction(item.action!, to: item.target, from: item))
+    precondition(testDelegate.windows.count == count + 1)
+    return testDelegate.windows.last!
+}
+let firstTab = newFromMenu()
+let secondTab = newFromMenu()
 let originalGroup = firstTab.group
 precondition(firstTab.window === secondTab.window && originalGroup.selected === secondTab)
 let tabDeadline = Date(timeIntervalSinceNow: 12)
@@ -416,8 +422,28 @@ while (firstTab.loadingView.isHidden == false || secondTab.loadingView.isHidden 
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
 }
 precondition(firstTab.ready && secondTab.ready && originalGroup.selected === secondTab)
+let pendingTab = newFromMenu()
+let rapidTab = newFromMenu()
+precondition(originalGroup.tabs == [firstTab,secondTab,pendingTab,rapidTab])
+precondition(originalGroup.displayed === secondTab && originalGroup.selected === rapidTab)
+precondition(!secondTab.container.isHidden && rapidTab.container.isHidden)
+precondition(pendingTab.window === secondTab.window && rapidTab.window === secondTab.window)
+// Closing the latest request must immediately select the preceding tab,
+// and the closing renderer's eventual completion must not take focus.
+originalGroup.closeTab(rapidTab)
+precondition(originalGroup.selected === pendingTab && originalGroup.displayed === secondTab)
+let pendingDeadline = Date(timeIntervalSinceNow: 12)
+while !pendingTab.loadingView.isHidden && Date() < pendingDeadline {
+    precondition(originalGroup.displayed?.hasFrame == true, "Tab strip disappeared while creating a tab")
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+}
+precondition(pendingTab.ready && originalGroup.displayed === pendingTab && secondTab.container.isHidden)
+originalGroup.closeTab(pendingTab)
+precondition(originalGroup.selected === secondTab && originalGroup.displayed === secondTab)
+print("New command kept the original window and a painted tab strip through rapid open and close")
 secondTab.web.evaluateJavaScript("document.querySelector('.tab-select').click()")
-while originalGroup.selected !== firstTab && Date() < tabDeadline {
+let selectionDeadline = Date(timeIntervalSinceNow: 8)
+while originalGroup.selected !== firstTab && Date() < selectionDeadline {
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
 }
 precondition(originalGroup.selected === firstTab && secondTab.container.isHidden)
@@ -427,9 +453,9 @@ originalGroup.drop(firstTab, all:false, at:NSPoint(x:-20000,y:-20000))
 let detached = firstTab.group
 precondition(detached !== originalGroup && originalGroup.selected === secondTab)
 precondition(firstWeb.window === detached.window && firstTab.text == "unsaved")
-testDelegate.open(nil)
-let thirdTab = testDelegate.windows.last!
+let thirdTab = newFromMenu()
 precondition(thirdTab.group === detached)
+precondition(detached.displayed === firstTab && !firstTab.container.isHidden && thirdTab.container.isHidden)
 // Leave part of each window exposed, then hit-test the document and title bar.
 originalGroup.window.setFrame(NSRect(x:20,y:55,width:650,height:500),display:true)
 detached.window.setFrame(NSRect(x:490,y:155,width:650,height:500),display:true)

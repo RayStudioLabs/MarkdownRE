@@ -317,9 +317,13 @@ async function openDocument(file, win){
     tabs.add(doc,win);
     pending = null;
     makeMenu();
+    // Raise an existing window only at the user's request, never when a
+    // background tab finishes loading after the user has switched windows.
+    const firstShow = !doc.win.isVisible() && !doc.win.isMinimized();
+    if (!firstShow && !doc.win.isFocused()) tabs.focus(doc);
     await contents.loadURL(UI);
     if (!documents.has(doc.id)) return;
-    if(doc.win.active===doc)tabs.focus(doc);
+    if(firstShow && doc.win.active===doc)tabs.focus(doc);
     if(file)app.addRecentDocument(file);
   } catch(error) {
     if (!doc || documents.has(doc.id)) dialog.showErrorBox(t('openFailed'),localizedError(error));
@@ -411,7 +415,7 @@ function editItem(command, key) {
 
 function makeMenu(){Menu.setApplicationMenu(Menu.buildFromTemplate([
  ...(process.platform==='darwin'?[{role:'appMenu'}]:[]),
- {id:'file',label:t('file'),submenu:[{id:'newDocument',label:t('new'),accelerator:'CmdOrCtrl+N',click:()=>openDocument()},{id:'openDocument',label:t('open'),accelerator:'CmdOrCtrl+O',click:(_item,win)=>chooseOpen(win?.tabs ? win : tabs.last())},{label:t('recent'),submenu:[{role:'recentDocuments',submenu:[{role:'clearRecentDocuments',label:t('clearRecent')}]}]},{type:'separator'},{label:t('save'),accelerator:'CmdOrCtrl+S',click:()=>{const d=focused();if(d)void save(d);}},{id:'saveAs',label:t('saveAs'),accelerator:'CmdOrCtrl+Shift+S',click:()=>{const d=focused();if(d)void save(d,true);}},{id:'exportPdf',label:t('exportPdf'),click:()=>{const d=focused();if(d)void choosePDFExport(d);}},...(process.platform==='win32'?[{type:'separator'},{id:'defaultApp',label:t('defaultApp'),click:()=>void openDefaultAppSettings({dialog,shell,win:BaseWindow.getFocusedWindow(),t})}]:[]),{type:'separator'},{accelerator:'CmdOrCtrl+W',label:t('close'),click:()=>{const d=focused();if(d)void tabs.close(d);else BaseWindow.getFocusedWindow()?.close();}},{role:'quit',label:t('quit')}]},
+ {id:'file',label:t('file'),submenu:[{id:'newDocument',label:t('new'),accelerator:'CmdOrCtrl+N',click:(_item,win)=>openDocument(undefined,win?.tabs ? win : undefined)},{id:'openDocument',label:t('open'),accelerator:'CmdOrCtrl+O',click:(_item,win)=>chooseOpen(win?.tabs ? win : tabs.last())},{label:t('recent'),submenu:[{role:'recentDocuments',submenu:[{role:'clearRecentDocuments',label:t('clearRecent')}]}]},{type:'separator'},{label:t('save'),accelerator:'CmdOrCtrl+S',click:()=>{const d=focused();if(d)void save(d);}},{id:'saveAs',label:t('saveAs'),accelerator:'CmdOrCtrl+Shift+S',click:()=>{const d=focused();if(d)void save(d,true);}},{id:'exportPdf',label:t('exportPdf'),click:()=>{const d=focused();if(d)void choosePDFExport(d);}},...(process.platform==='win32'?[{type:'separator'},{id:'defaultApp',label:t('defaultApp'),click:()=>void openDefaultAppSettings({dialog,shell,win:BaseWindow.getFocusedWindow(),t})}]:[]),{type:'separator'},{accelerator:'CmdOrCtrl+W',label:t('close'),click:()=>{const d=focused();if(d)void tabs.close(d);else BaseWindow.getFocusedWindow()?.close();}},{role:'quit',label:t('quit')}]},
  {id:'edit',label:t('edit'),submenu:[editItem('undo','Z'),editItem('redo','Shift+Z'),{type:'separator'},
    editItem('cut','X'),editItem('copy','C'),{role:'paste',label:t('paste')},editItem('selectAll','A'),
    {type:'separator'},{label:t('find'),accelerator:'CmdOrCtrl+F',click:()=>{const d=focused();if(d)send(d,{type:'find'});}}]},
@@ -434,6 +438,7 @@ async function start(){
     if (!doc || event.senderFrame.url!==UI) return;
     switch(message.type){
       case 'tab':tabs.handle(doc,message);break;
+      case 'displayReady':tabs.displayReady(doc);break;
       case 'ready': {
         void doc.settled().then(() => {
           if (!documents.has(doc.id)) return;
