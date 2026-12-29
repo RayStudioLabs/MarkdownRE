@@ -6,7 +6,7 @@ import {readSize} from './document-source.js';
 
 // One in-flight operation per document bounds the queue. A slow or broken
 // worker can be stopped without blocking the editor or losing the model.
-function renderer() {
+export function createPreviewWorker() {
   const worker = new PreviewWorker();
   let pending;
   const done = (result, error) => {
@@ -73,7 +73,7 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
           // If the optional first screen timed out, retry the structural
           // pass on its own. Pages have independent timeouts and fallbacks.
           worker.close();
-          worker = renderer();
+          worker = createPreviewWorker();
           result = await worker.run({...chunk, skipFirst:true});
         }
         if (result.type === 'first' && data.id === version && !pages) setPreviewHTML(element, result, getBase());
@@ -92,7 +92,7 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
   async function execute(data) {
     running = true;
     try {
-      worker ||= renderer();
+      worker ||= createPreviewWorker();
       const result = await run(data);
       if (data.id !== version) return;
       if (result.type === 'resync') {
@@ -211,27 +211,4 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
       else syncPreviewScroll(editor, element);
     }
   };
-}
-
-// Export uses a fresh snapshot and an isolated worker. The visible, virtual
-// preview may contain only one section, or may not exist in editor-only mode.
-export async function printablePreview(text, large, base) {
-  const worker = renderer();
-  const content = document.createElement('main');
-  try {
-    const result = await worker.run({type:'document', id:1, text, large});
-    if (result.type === 'index') {
-      const part = document.createElement('div');
-      for (let number = 0; number < result.pages.length; number++) {
-        const page = await worker.run({type:'page', id:1, number});
-        setPreviewHTML(part, page, base);
-        while (part.firstChild) content.appendChild(part.firstChild);
-      }
-    } else {
-      setPreviewHTML(content, result, base);
-    }
-    return content;
-  } finally {
-    worker.close();
-  }
 }

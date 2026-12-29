@@ -29,7 +29,7 @@ const normalizeLabel = label => label.trim().replace(/\s+/g, ' ').toLowerCase();
 
 // Feed complete lines, including the newline where present. Pages describe
 // half-open contiguous source ranges. No text or syntax trees are kept per row.
-export function createPageIndex() {
+export function createPageIndex({skipHeadings = false} = {}) {
   const pages = [], headings = [], definitions = new Map();
   let offset = 0, line = 1, start = 0, first = 1, contextLine = 0;
   let fence, html, table, prefix = '', previous = '', previousStart = 0;
@@ -144,8 +144,8 @@ export function createPageIndex() {
         fence = {marker, start:offset, body:end, line, split:false};
       } else {
         if (delimiter && previous.length + value.length < 4096) table = copyText(previous + '\n' + raw);
-        if (heading) headings.push({line, level:heading[1].length, title:copyText(headingText(heading[2] || ''))});
-        else if (setext && !/^ {0,3}(?:#|>|[-+*] |\d+[.)] )/.test(previous)) {
+        if (heading && !skipHeadings) headings.push({line, level:heading[1].length, title:copyText(headingText(heading[2] || ''))});
+        else if (!skipHeadings && setext && !/^ {0,3}(?:#|>|[-+*] |\d+[.)] )/.test(previous)) {
           headings.push({line:line-1, level:setext[1][0] === '=' ? 1 : 2, title:copyText(headingText(previous))});
         }
         // Only complete, single-line link definitions can be copied across
@@ -176,8 +176,8 @@ export function createPageIndex() {
 
 // Native reads can split lines anywhere. Retain at most one short incomplete
 // line, even for a file with no line breaks at all.
-export function streamIndex() {
-  const index = createPageIndex();
+export function streamIndex(options) {
+  const index = createPageIndex(options);
   let carry = '', continued = false;
   function append(chunk, final = false) {
     const text = carry + chunk;

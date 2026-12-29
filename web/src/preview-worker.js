@@ -14,27 +14,30 @@ function literal(text) {
 
 // A malformed or very deeply nested fragment should never abort indexing
 // the remaining file. Use escaped source when the parser cannot finish.
-async function render(text) {
+async function render(text, print = false) {
   if (!excessiveNesting(text)) {
     try {
       let spans;
-      const html = await renderMarkdown(text, value => { spans = value; });
+      const html = await renderMarkdown(text, print ? undefined : value => { spans = value; });
       return {html, spans};
     } catch { /* parser limit */ }
   }
   return literal(text);
 }
 
-function sendIndex(id) {
+function sendIndex(id, print = false) {
   index.pages = index.pages.filter(page => !page.hidden);
-  if (index.pages.length) self.postMessage({type:'index', id, pages:index.pages, headings:index.headings});
+  // The print producer only needs the next source range. Keep the index in
+  // this worker and never copy a whole page list or outline into the window.
+  if (print) self.postMessage({type:'index', id, next:index.pages[0]});
+  else if (index.pages.length) self.postMessage({type:'index', id, pages:index.pages, headings:index.headings});
   else self.postMessage({type:'preview', id, html:'', spans:[]});
   index.headings = null;
 }
 
 // Keep only a few recently parsed fragments. Exact input, including synthetic
 // table headers and link definitions, is the key. Edits elsewhere can reuse it.
-async function renderPage(page, raw) {
+async function renderPage(page, raw, print = false) {
   const input = pageInput(page, raw, index?.definitions ?? new Map());
   const key = (input.literal ? 'l' : 'm') + input.text;
   let result = cache.get(key);
@@ -42,8 +45,8 @@ async function renderPage(page, raw) {
     cache.delete(key);
     cache.set(key, result);
   } else {
-    const {html, spans} = input.literal ? literal(input.text) : await render(input.text);
-    const size = key.length + html.length + spans.length * 24;
+    const {html, spans} = input.literal ? literal(input.text) : await render(input.text, print);
+    const size = key.length + html.length + (spans?.length ?? 0) * 24;
     result = {html, spans, size};
     cache.set(key, result);
     cacheSize += size;
@@ -64,13 +67,13 @@ self.onmessage = async ({data}) => {
       if (data.first) {
         version = id;
         source = '';
-        stream = streamIndex();
+        stream = streamIndex({skipHeadings:data.print});
         index = stream.index;
       }
       if (data.last) {
         index = stream.append(data.text, true);
         stream = null;
-        sendIndex(id);
+        sendIndex(id, data.print);
       } else {
         stream.append(data.text);
         const page = index.pages.find(p => !p.hidden);
@@ -125,8 +128,9 @@ self.onmessage = async ({data}) => {
     } else if (type === 'page') {
       const page = data.page ?? index.pages[number];
       if (id !== version && !data.page) throw new Error('Obsolete preview');
-      const result = await renderPage(page, data.raw ?? source.slice(page.from, page.to));
-      self.postMessage({type:'page', id, number, ...result});
+      const result = await renderPage(page, data.raw ?? source.slice(page.from, page.to), data.print);
+      if (data.print && result.html.length > data.maxMarkup) throw new Error('PDF fragment too large');
+      self.postMessage({type:'page', id, number, ...result, next:data.print ? index?.pages[number+1] : undefined});
     }
   } catch (error) {
     self.postMessage({type:'error', id, number, message:error.message});
