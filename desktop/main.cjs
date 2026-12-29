@@ -151,12 +151,10 @@ async function exportPDF(doc,file){
   if(doc.exportingPDF)return false;
   doc.exportingPDF=true;
   try {
-    await doc.view.webContents.executeJavaScript('window.preparePDFExport(true)');
-    const data=await doc.view.webContents.printToPDF({pageSize:'A4',printBackground:true,margins:{top:0.67,bottom:0.67,left:0.67,right:0.67}});
-    await atomicSave(file,data,await fileHash(file));
+    await require('./pdf-export.cjs').savePDF(doc.view.webContents,file);
     return true;
-  } catch(error){await errorBox(doc,error);return false;}
-  finally{if(!doc.win.isDestroyed())await doc.view.webContents.executeJavaScript('window.finishPDFExport()').catch(()=>{});doc.exportingPDF=false;}
+  } catch(error){if(!doc.win.isDestroyed())await errorBox(doc,error);return false;}
+  finally{doc.exportingPDF=false;}
 }
 async function choosePDFExport(doc){
   const defaultPath=doc.file?path.join(path.dirname(doc.file),path.parse(doc.file).name+'.pdf'):`${t('untitled')}.pdf`;
