@@ -14,10 +14,15 @@ build/lifecycle-test/WindowLifecycle "$PWD/web-dist"
 # Cross-check the actual text stream with an independent PDF reader when installed.
 if command -v pdftotext >/dev/null; then
     python3 - <<'PY'
+import os
 import subprocess
-for file, prefix, count in [('batches','BatchItem',500), ('lines','DenseItem',600), ('wrapped','FlowItem',900)]:
+fixtures = [('batches','BatchItem',500), ('lines','DenseItem',600), ('wrapped','FlowItem',900)]
+if os.environ.get('MARKDOWNRE_PDF_STRESS') == '1':
+    fixtures.append(('visible','BatchRow',90000))
+for file, prefix, count in fixtures:
     text = subprocess.check_output(['pdftotext','-layout',f'build/lifecycle-test/print-{file}.pdf','-'],text=True)
-    assert text.split() == [f'{prefix}{i:04d}' for i in range(1,count+1)], f"Out-of-order or duplicate {prefix} text"
+    digits = 5 if file == 'visible' else 4
+    assert text.split() == [f'{prefix}{i:0{digits}d}' for i in range(1,count+1)], f"Out-of-order or duplicate {prefix} text"
     print(f"PASS pdftotext verified {count} ordered {file} markers")
 PY
 fi

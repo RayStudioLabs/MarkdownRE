@@ -280,15 +280,20 @@ print("PDF tables: short table kept intact; long-table headers repeated on \(tab
 // A disk-backed file with 90k hidden lines has three non-empty print batches.
 // A full snapshot, rendering the comment, or printing empty batches would all
 // make this a very different document.
-func checkDiskPDF() throws {
+func checkDiskPDF(stress: Bool = false) throws {
     let directory = fixtureURL.deletingLastPathComponent()
-    let markdown = directory.appendingPathComponent("print-batches.md")
-    let destination = directory.appendingPathComponent("print-batches.pdf")
-    let rows = (1...500).map { String(format: "BatchItem%04d", $0) }
-    let hidden = "<!--\n" + String(repeating: "HiddenRecord\n", count: 90_000) + "-->\n\n"
-    try (hidden + rows.joined(separator: "\n\n")).write(to: markdown, atomically: true, encoding: .utf8)
+    let name = stress ? "print-visible" : "print-batches"
+    let markdown = directory.appendingPathComponent(name + ".md")
+    let destination = directory.appendingPathComponent(name + ".pdf")
+    let count = stress ? 90_000 : 500
+    func label(_ i: Int) -> String { String(format: stress ? "BatchRow%05d" : "BatchItem%04d", i) }
+    do {
+        let hidden = stress ? "" : "<!--\n" + String(repeating: "HiddenRecord\n", count: 90_000) + "-->\n\n"
+        let rows = (1...count).map(label).joined(separator: stress ? "\n" : "\n\n")
+        try (hidden + rows).write(to: markdown, atomically: true, encoding: .utf8)
+    }
     let document = try DocumentWindow(server: testDelegate.server, url: markdown)
-    let deadline = Date(timeIntervalSinceNow: 45)
+    let deadline = Date(timeIntervalSinceNow: stress ? 900 : 45)
     while !document.loadingView.isHidden && Date() < deadline {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     }
@@ -299,20 +304,29 @@ func checkDiskPDF() throws {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     }
     guard completed == true, let pdf = PDFDocument(url: destination) else { fatalError("Disk PDF export failed") }
-    let pages = (0..<pdf.pageCount).map { pdf.page(at: $0)?.string ?? "" }
-    precondition((10...40).contains(pages.count) && pages.allSatisfy { $0.contains("BatchItem") })
-    let printed = pages.flatMap { $0.split(whereSeparator: \.isWhitespace).map(String.init) }
-    precondition(printed == rows, "Disk PDF output was duplicated, dropped or reordered at a batch boundary")
-
+    precondition(stress ? pdf.pageCount >= 209 : (10...40).contains(pdf.pageCount))
+    var printed = 0
+    for number in 0..<pdf.pageCount {
+        autoreleasepool {
+            let tokens = (pdf.page(at: number)?.string ?? "").split(whereSeparator: \.isWhitespace)
+            precondition(!tokens.isEmpty, "Blank PDF sheet \(number + 1)")
+            for token in tokens {
+                printed += 1
+                precondition(token == label(printed), "Out-of-order row \(printed) at sheet \(number + 1), got \(token)")
+            }
+        }
+    }
+    precondition(printed == count, "Missing PDF rows")
     let revision = DocumentRevision(destination)
     var cancelled: Bool?
     document.exportPDF(to: destination) { cancelled = $0 }
     document.window.performClose(nil)
     while cancelled == nil && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
     precondition(cancelled == false && revision == DocumentRevision(destination), "Closing an export replaced the previous PDF")
-    print("PDF batches: 90k hidden lines skipped, 500 numbered paragraphs in order over \(pages.count) nonempty pages")
+    print("PASS \(name) PDFKit verified \(printed) ordered markers over \(pdf.pageCount) nonempty pages")
 }
 try checkDiskPDF()
+if ProcessInfo.processInfo.environment["MARKDOWNRE_PDF_STRESS"] == "1" { try checkDiskPDF(stress: true) }
 
 // Exercise much narrower line gaps, both explicit Markdown line breaks and
 // natural wrapping of one uninterrupted paragraph across physical pages.
