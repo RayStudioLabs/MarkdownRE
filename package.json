@@ -12,6 +12,7 @@
     "test:desktop": "npm run build && node tests/desktop-smoke.cjs && node tests/desktop-outline.cjs && node tests/desktop-find.cjs && node tests/desktop-table-layout.cjs && node tests/desktop-pdf-tables.cjs && node tests/desktop-i18n.cjs && node tests/desktop-tabs.cjs && node tests/desktop-long-document.cjs && node tests/desktop-document-cache.cjs && node tests/desktop-paged-editing.cjs && node tests/desktop-long-find.cjs"
   },
   "devDependencies": {
+    "@eslint-community/regexpp": "4.12.4",
     "@types/node": "^26.6.5",
     "electron": "45.1.0",
     "electron-builder": "26.18.0",
@@ -35,5 +36,8 @@
   "type": "module",
   "author": "RayStudioLabs",
   "main": "desktop/main.cjs",
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "pdf-lib": "1.17.1"
+  }
 }

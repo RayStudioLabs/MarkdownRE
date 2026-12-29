@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8')).packages;
-const roots = ['monaco-editor', 'lucide-static', 'unified', 'remark-parse', 'remark-gfm', 'remark-math', 'remark-rehype', 'rehype-raw', 'rehype-sanitize', 'rehype-mathjax', 'rehype-highlight', 'rehype-stringify'];
+const roots = ['@eslint-community/regexpp', 'pdf-lib', 'monaco-editor', 'lucide-static', 'unified', 'remark-parse', 'remark-gfm', 'remark-math', 'remark-rehype', 'rehype-raw', 'rehype-sanitize', 'rehype-mathjax', 'rehype-highlight', 'rehype-stringify'];
 const seen = new Set();
 function resolve(from, name) {
   let dir = from;

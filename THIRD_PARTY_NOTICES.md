@@ -22,7 +22,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ## Cross-platform desktop runtime
 
-Windows and Linux packages include Electron (MIT) and Chromium. Electron's `LICENSE` and Chromium's `LICENSES.chromium.html` are included with each desktop distribution. The bundled editor and renderer also use Monaco Editor (MIT), unified/remark/rehype packages (MIT), highlight.js (BSD-3-Clause), and MathJax (Apache-2.0); their complete license texts and notices are included in `THIRD_PARTY_LICENSES.txt`. Build-only tools such as electron-builder and Playwright are not shipped as runtime dependencies.
+Windows and Linux packages include Electron (MIT) and Chromium. Electron's `LICENSE` and Chromium's `LICENSES.chromium.html` are included with each desktop distribution. The bundled editor and renderer also use Monaco Editor (MIT), unified/remark/rehype packages (MIT), highlight.js (BSD-3-Clause), MathJax (Apache-2.0), and @eslint-community/regexpp (MIT). The Electron PDF exporter uses pdf-lib (MIT). Their complete license texts and notices are included in `THIRD_PARTY_LICENSES.txt`. Build-only tools such as electron-builder and Playwright are not shipped as runtime dependencies.
 
 ## SleepControl DMG layout scripts
 
