@@ -267,6 +267,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
             window.makeFirstResponder(doc.web)
         }
         owner?.lastGroup = self
+        owner?.updateEditTargets()
         refresh()
     }
 
@@ -370,7 +371,11 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         transfer(doc, all:all, to:destination)
     }
 
-    func windowDidBecomeKey(_ notification: Notification) { owner?.lastGroup = self }
+    func windowDidBecomeKey(_ notification: Notification) {
+        owner?.lastGroup = self
+        owner?.updateEditTargets()
+    }
+    func windowDidResignKey(_ notification: Notification) { owner?.updateEditTargets(reset: true) }
 
     func windowWillMove(_ notification: Notification) {
         guard NSEvent.pressedMouseButtons & 1 != 0, moveTimer == nil else { return }
@@ -504,25 +509,29 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     let loadingView: NSView
     var url: URL?
     private let buffer = DocumentBuffer()
-    private let sourceQueue = DispatchQueue(label: "MarkdownRE.preview", qos: .userInitiated)
+    private let sourceQueue = DispatchQueue(label: "MarkdownRE.document", qos: .userInitiated)
     private(set) var source: DocumentCache?
-    private var openingSource: String?
+    // A failed append must not let a following save or close silently accept
+    // a partial document. Retries restore the exact same version sequence.
+    private var rejectedEdit: (id: String, through: Int)?
+    private var copyRequest: Int?
+    private var sourceFocused = false
+    private var sourceHistory = false
     private var reloading = false
+    private var changedDuringReload = false
     var text: String {
         get { (try? source?.materialize()) ?? buffer.text }
         set {
             if let snapshot = source {
-                guard let original = try? snapshot.materialize() else { return }
+                guard let original = try? snapshot.savedText() else { return }
                 setDocument(.text(original, snapshot.format, revision))
             }
             buffer.change(["text": newValue])
         }
     }
-    var savedText: String { source == nil ? buffer.savedText : text }
-    var isEdited: Bool { buffer.isEdited }
-    var encoding: String.Encoding = .utf8
-    var byteOrderMark = Data()
-    var newline = "\n"
+    var savedText: String { (try? source?.savedText()) ?? buffer.savedText }
+    var isEdited: Bool { rejectedEdit != nil || (source?.isEdited ?? buffer.isEdited) }
+    private var format = DocumentDecoder(header: Data())
     private var revision: DocumentRevision?
     var ready = false
     fileprivate var showRequested = false
@@ -574,8 +583,11 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         }
     }
     private func setDocument(_ input: DocumentSource) {
-        let format: DocumentDecoder
-        openingSource = nil
+        rejectedEdit = nil
+        copyRequest = nil
+        sourceFocused = false
+        sourceHistory = false
+        group.owner?.updateEditTargets()
         switch input {
         case .preview(let snapshot):
             source = snapshot
@@ -588,22 +600,20 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             revision = stamp
             buffer.reset(to: contents)
         }
-        newline = format.newline
-        encoding = format.encoding
-        byteOrderMark = format.byteOrderMark
     }
 
     private func checkSync() -> Bool {
+        if rejectedEdit != nil { showError(tr("editorUnresponsive")); return false }
         guard buffer.needsResync else { return true }
         send(["type": "requestResync"])
         showError(tr("editorUnresponsive"))
         return false
     }
 
-    private func reloadDocument(previewOnly: Bool) {
+    private func reloadDocument() {
         let reply: [String: Any] = ["type": "reloadFinished", "hasFile": url != nil]
         guard !reloading else { return }
-        guard let file = url, openingSource == nil, checkSync() else { send(reply); return }
+        guard let file = url, checkSync() else { send(reply); return }
         if isEdited {
             let alert = NSAlert()
             alert.messageText = tr("confirmReload")
@@ -611,13 +621,17 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             alert.addButton(withTitle: tr("reloadDocument"))
             guard alert.runModal() == .alertSecondButtonReturn else { send(reply); return }
         }
-        if previewOnly && !isEdited && DocumentCache.eligible(file) {
+        if DocumentCache.eligible(file) {
             reloading = true
+            changedDuringReload = false
             sourceQueue.async { [weak self] in
                 let replacement = Result { try DocumentSource.read(file) }
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.ready else { return }
                     self.reloading = false
+                    // A formerly small file can grow externally. Keep any
+                    // in-flight editor changes that arrived while it loaded.
+                    guard !self.changedDuringReload else { self.send(reply); return }
                     self.finishReload(replacement, reply: reply)
                 }
             }
@@ -627,10 +641,11 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
     private func finishReload(_ replacement: Result<DocumentSource, Error>, reply: [String: Any]) {
         var result = reply
+        guard rejectedEdit == nil else { send(reply); return }
         do {
             setDocument(try replacement.get())
             updateTitle()
-            if let source = source { result["source"] = ["id":source.id, "length":source.length] }
+            if let source = source { result["source"] = source.metadata }
             else { result["text"] = buffer.text }
         } catch { showError(error.localizedDescription) }
         send(result)
@@ -693,7 +708,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             guard let self = self else { return }
             guard success else { self.reveal(); self.showError(tr("settingsFailed")); return }
             var document: [String: Any] = ["type":"document","hasFile":self.url != nil,"base":self.server.origin + "doc/\(self.id)/"]
-            if let source = self.source { document["source"] = ["id":source.id, "length":source.length] }
+            if let source = self.source { document["source"] = source.metadata }
             else { document["text"] = self.buffer.text }
             self.send(document) { [weak self] success in
                 guard let self = self else { return }
@@ -701,57 +716,98 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
         }
     }
-    private func readSource(_ message: [String: Any], open: Bool) {
-        guard let sourceID = message["sourceId"] as? String else { return }
-        var response: [String: Any] = ["type":open ? "sourceText" : "sourceRange", "sourceId":sourceID]
-        if !open {
-            guard let request = message["request"] as? NSNumber,
-                  CFGetTypeID(request) != CFBooleanGetTypeID(), request.doubleValue.isFinite else { return }
-            response["request"] = request
-        }
-        let failure = response.merging(["error":tr("documentFailed")]) { _, new in new }
-        guard let snapshot = source, snapshot.id == sourceID else { send(failure); return }
-        let start = DocumentBuffer.number(message["start"]), length = DocumentBuffer.number(message["length"])
-        if open {
-            guard !reloading else { send(failure); return }
-            guard openingSource == nil else { return }
-            openingSource = sourceID
-        }
-        let reply = response
-        sourceQueue.async { [weak self, weak snapshot] in
-            let result: String?
-            if open { result = try? snapshot?.materialize() }
-            else if let start = start, let length = length { result = try? snapshot?.read(start: start, length: length) }
-            else { result = nil }
-            DispatchQueue.main.async { [weak self, weak snapshot] in
+    private func readSource(_ message: [String: Any]) {
+        guard let sourceID = message["sourceId"] as? String,
+              let request = DocumentCache.integer(message["request"]) else { return }
+        let reply: [String: Any] = ["type":"sourceRange", "sourceId":sourceID, "request":request]
+        let failure = reply.merging(["error":tr("documentFailed")]) { _, new in new }
+        guard let cache = source, cache.id == sourceID,
+              message["version"] == nil || DocumentCache.integer(message["version"]) == cache.version,
+              let start = DocumentCache.integer(message["start"]),
+              let length = DocumentCache.integer(message["length"]) else { send(failure); return }
+        let view = cache.snapshot
+        sourceQueue.async { [weak self, weak cache] in
+            let value = try? view.read(start: start, length: length)
+            DispatchQueue.main.async { [weak self, weak cache] in
                 guard let self = self, self.ready else { return }
-                guard let snapshot = snapshot, self.source === snapshot, let value = result else {
-                    if open && self.openingSource == sourceID { self.openingSource = nil }
-                    self.send(failure)
-                    return
-                }
+                guard let cache = cache, self.source === cache, let value = value else { self.send(failure); return }
                 var packet = reply
                 packet["text"] = value
-                // Prepare the native mirror before the page can emit its first edit.
-                if open {
-                    self.buffer.reset(to: value)
-                    self.source = nil
-                }
-                // Passing strings as arguments avoids generating JavaScript
-                // source code from hundreds of thousands of characters.
-                self.web.callAsyncJavaScript("window.receiveNative(message)", arguments: ["message":packet], in: nil, in: .page) { [weak self] delivery in
-                    guard let self = self, self.ready else { return }
-                    if open {
-                        guard self.openingSource == sourceID else { return }
-                        self.openingSource = nil
-                    }
-                    if case .failure = delivery {
-                        if open && !self.isEdited { self.setDocument(.preview(snapshot)) }
-                        self.send(failure)
-                    }
+                self.web.callAsyncJavaScript("window.receiveNative(message)", arguments:["message":packet], in:nil, in:.page) { [weak self] delivery in
+                    if case .failure = delivery { self?.send(failure) }
                 }
             }
         }
+    }
+
+    // Only an explicit copy/cut requests the selected text in one string.
+    // Never clear the clipboard for a failed, superseded or stale request.
+    private func copySource(_ message: [String: Any]) {
+        guard let id = message["sourceId"] as? String, let request = DocumentCache.integer(message["request"]) else { return }
+        let reply: [String: Any] = ["type":"sourceCopied", "sourceId":id, "request":request]
+        let failure = reply.merging(["error":tr("documentFailed")]) { _, new in new }
+        guard let cache = source, cache.id == id, rejectedEdit == nil, !reloading,
+              let version = DocumentCache.integer(message["version"]), version == cache.version,
+              let start = DocumentCache.integer(message["start"]),
+              let count = DocumentCache.integer(message["length"]), count > 0 else { send(failure); return }
+        let view = cache.snapshot
+        let change = NSPasteboard.general.changeCount
+        copyRequest = request
+        sourceQueue.async { [weak self, weak cache] in
+            let text = try? view.selection(start: start, length: count)
+            DispatchQueue.main.async { [weak self, weak cache] in
+                guard let self = self, self.ready else { return }
+                let board = NSPasteboard.general
+                guard self.copyRequest == request, let cache = cache, self.source === cache,
+                      cache.version == version, self.rejectedEdit == nil, !self.reloading,
+                      board.changeCount == change, let text = text else { self.send(failure); return }
+                self.copyRequest = nil
+                board.clearContents()
+                self.send(board.writeObjects([text as NSString]) ? reply : failure)
+            }
+        }
+    }
+
+    // Apply in bridge order. No subsequent save, reload or close can race
+    // ahead of a paste, even when both commands came from the same JS task.
+    private func editSource(_ message: [String: Any]) {
+        guard let id = message["sourceId"] as? String, !id.isEmpty else { return }
+        let requested = DocumentCache.integer(message["version"])
+        var reply: [String: Any] = ["type":"sourceEdited", "sourceId":id, "version":requested ?? -1]
+        let wasEdited = isEdited
+        let promote = message["promote"] as? Bool == true
+        let ownsRequest = source?.id == id || (source == nil && (rejectedEdit?.id == id || (rejectedEdit == nil && promote)))
+        do {
+            guard ownsRequest, !reloading, !buffer.needsResync else { throw CocoaError(.fileReadCorruptFile) }
+            if let flag = message["promote"], CFGetTypeID(flag as CFTypeRef) != CFBooleanGetTypeID() {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            if let cache = source {
+                guard !promote else { throw CocoaError(.fileReadCorruptFile) }
+                try cache.edit(message)
+            } else {
+                guard promote else { throw CocoaError(.fileReadCorruptFile) }
+                let draft = try DocumentCache(promoting: buffer.text, savedText: buffer.isEdited ? buffer.savedText : nil,
+                                              id:id, format:format, revision:revision)
+                try draft.edit(message)
+                source = draft
+                buffer.reset(to: "")
+            }
+            if let failed = rejectedEdit, let version = requested, version >= failed.through { rejectedEdit = nil }
+        } catch {
+            let next = (source?.version ?? 0) + 1
+            if ownsRequest && (requested ?? next) >= next {
+                rejectedEdit = (id, max(rejectedEdit?.through ?? 0, requested ?? next))
+            }
+            reply["error"] = error.localizedDescription
+        }
+        if wasEdited != isEdited { updateTitle() }
+        send(reply)
+    }
+
+    fileprivate func handlesEdit(_ command: String) -> Bool {
+        guard source != nil, !reloading else { return false }
+        return sourceFocused || (sourceHistory && (command == "undo" || command == "redo"))
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -769,12 +825,19 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
         case "displayReady": showPreparedContent()
         case "openDocument": (NSApp.delegate as? AppDelegate)?.openDocument(nil)
-        case "reloadDocument": reloadDocument(previewOnly: data["previewOnly"] as? Bool == true)
+        case "reloadDocument": reloadDocument()
         case "saveDocument": _ = save()
-        case "readSource": readSource(data, open: false)
-        case "openSource": readSource(data, open: true)
+        case "readSource": readSource(data)
+        case "copySource": copySource(data)
+        case "editSource": editSource(data)
+        case "sourceFocus":
+            guard let cache = source, cache.id == data["sourceId"] as? String else { return }
+            sourceFocused = data["focused"] as? Bool == true
+            sourceHistory = data["history"] as? Bool == true
+            group.owner?.updateEditTargets()
         case "changed":
             guard source == nil else { return }
+            if reloading { changedDuringReload = true }
             let wasEdited = isEdited, syncing = buffer.needsResync
             buffer.change(data)
             if !syncing && buffer.needsResync { send(["type":"requestResync"]) }
@@ -850,9 +913,9 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
                 try source.save(to: file, replacing: current)
             } else {
                 let snapshot = buffer.text
-                let output = newline == "\n" ? snapshot : snapshot.replacingOccurrences(of:"\n",with:newline)
-                guard var data = output.data(using:encoding) else { showError(tr("saveEncoding")); return false }
-                if !byteOrderMark.isEmpty { data.insert(contentsOf: byteOrderMark, at: 0) }
+                let output = format.newline == "\n" ? snapshot : snapshot.replacingOccurrences(of:"\n",with:format.newline)
+                guard var data = output.data(using:format.encoding) else { showError(tr("saveEncoding")); return false }
+                if !format.byteOrderMark.isEmpty { data.insert(contentsOf: format.byteOrderMark, at: 0) }
                 guard current == DocumentRevision(file) else { throw CocoaError(.fileWriteFileExists) }
                 try data.write(to:file,options:.atomic)
                 buffer.reset(to: snapshot)
@@ -861,12 +924,21 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             url = file; revision = DocumentRevision(file)
             server.setFolder(file.deletingLastPathComponent(),for:id); updateTitle()
             if pathChanged { send(["type":"documentBase", "base":server.origin + "doc/\(id)/"]) }
+            if let source = source { send(["type":"sourceSaved", "sourceId":source.id, "version":source.version]) }
             (NSApp.delegate as? AppDelegate)?.recordRecent(file)
             return true
         } catch { showError("\(tr("saveFailed")): \(error.localizedDescription)"); return false }
     }
     func confirmClose() -> Bool {
         guard isEdited else { return true }
+        if rejectedEdit != nil {
+            let alert = NSAlert()
+            alert.messageText = tr("editorUnresponsive")
+            alert.informativeText = tr("loseChanges")
+            alert.addButton(withTitle: tr("cancel"))
+            alert.addButton(withTitle: tr("discard"))
+            return alert.runModal() == .alertSecondButtonReturn
+        }
         guard checkSync() else { return false }
         let alert = NSAlert(); alert.messageText = tr("saveChanges"); alert.informativeText = tr("loseChanges"); alert.addButton(withTitle:tr("save")); alert.addButton(withTitle:tr("cancel")); alert.addButton(withTitle:tr("discard"))
         switch alert.runModal() { case .alertFirstButtonReturn: return save(); case .alertThirdButtonReturn: return true; default: return false }
@@ -875,7 +947,8 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         showRequested = false
         ready = false
         source = nil
-        openingSource = nil
+        rejectedEdit = nil
+        copyRequest = nil
         web.navigationDelegate = nil
         web.stopLoading()
         server.setFolder(nil,for:id)
@@ -1001,7 +1074,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === documentMenu { populateDocumentMenu(menu) }
-        else { removeUnwantedEditItems(menu) }
+        else { updateEditTargets(); removeUnwantedEditItems(menu) }
     }
     func menuWillOpen(_ menu: NSMenu) { if menu !== documentMenu { removeUnwantedEditItems(menu) } }
 
@@ -1010,6 +1083,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let openQueue = DispatchQueue(label: "MarkdownRE.open", qos: .userInitiated)
     private var pendingFiles = Set<URL>()
     private var documentMenu = NSMenu()
+    private var editItems: [NSMenuItem] = []
+
+    // In a paged editor the WebView's selection and local undo stack cover
+    // only the mounted window. Keep the normal responder chain everywhere
+    // else, including the Find/Replace inputs. Paste always stays native.
+    fileprivate func updateEditTargets(reset: Bool = false) {
+        let doc = reset ? nil : active
+        for item in editItems {
+            guard let command = item.representedObject as? String else { continue }
+            let paged = doc?.handlesEdit(command) == true
+            let action = paged ? #selector(runSourceEdit(_:)) : Selector(command + ":")
+            if item.action != action {
+                item.action = action
+                item.target = paged ? self : nil
+            }
+            if command == "redo", item.isHidden == paged { item.isHidden = !paged }
+        }
+    }
+    @objc private func runSourceEdit(_ item: NSMenuItem) {
+        guard let command = item.representedObject as? String, let doc = active, doc.handlesEdit(command) else { return }
+        doc.send(["type":"edit", "command":command])
+    }
     var recentMenu = NSMenu(title:tr("recent"))
     var markdownHelp: MarkdownHelpWindow?
     var aboutWindow: AboutWindow?
@@ -1184,7 +1279,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         recentMenu = NSMenu(title:tr("recent"));let recent=NSMenuItem(title:tr("recent"),action:nil,keyEquivalent:"");recent.submenu=recentMenu;fm.addItem(recent);updateRecent()
         fm.addItem(.separator());add(fm,tr("save"),#selector(save(_:)),"s");add(fm,tr("saveAs"),#selector(saveAs(_:)),"s",[.command,.shift]);add(fm,tr("exportPdf"),#selector(exportPDF(_:)),"");fm.addItem(.separator());add(fm,tr("close"),#selector(closeActive(_:)),"w")
         let edit=NSMenuItem();bar.addItem(edit);let em=NSMenu(title:tr("edit"));em.delegate=self;edit.submenu=em
-        for (title,action,key) in [(tr("undo"),Selector(("undo:")),"z"),(tr("cut"),#selector(NSText.cut(_:)),"x"),(tr("copy"),#selector(NSText.copy(_:)),"c"),(tr("paste"),#selector(NSText.paste(_:)),"v"),(tr("selectAll"),#selector(NSText.selectAll(_:)),"a")] { em.addItem(withTitle:title,action:action,keyEquivalent:key) }
+        editItems.removeAll()
+        for (command, key) in [("undo","z"), ("redo","z"), ("cut","x"), ("copy","c"), ("paste","v"), ("selectAll","a")] {
+            let item = em.addItem(withTitle:tr(command), action:Selector(command + ":"), keyEquivalent:key)
+            if command == "redo" { item.keyEquivalentModifierMask = [.command,.shift] }
+            if command != "paste" {
+                item.representedObject = command
+                editItems.append(item)
+            }
+        }
+        updateEditTargets()
         em.addItem(.separator());add(em,tr("find"),#selector(findInDocument(_:)),"f")
         let view=NSMenuItem();bar.addItem(view);let vm=NSMenu(title:tr("view"));view.submenu=vm
         for (title,value,key) in [(tr("preview"),"preview","1"),(tr("editor"),"editor","2"),(tr("horizontal"),"horizontal","3"),(tr("vertical"),"vertical","4")] { let item=NSMenuItem(title:title,action:#selector(layout(_:)),keyEquivalent:key);item.target=self;item.representedObject=value;vm.addItem(item) }
