@@ -1,47 +1,82 @@
-import FindWorker from './find-worker.js?worker';
 import {readSize} from './document-source.js';
 
-// Keep offsets, not a RegExp match object (with its input) per occurrence.
-export function runFind({getText, source, width, pattern, replacement, finish, fail}) {
-  const length = source?.length, version = source?.version;
-  const stale = () => source && (source.version !== version || source.length !== length);
-  let worker, start = 0, cancelled = false;
+// One outstanding page or output chunk per worker. The watchdog only charges
+// time spent in the worker, not disk I/O, and can interrupt a native regexp
+// even when it never returns control to the worker's event loop.
+export function startFind(FindWorker, {getText, source, width, pattern, anchor, page, replacement,
+  beginReplace, current = () => true, finish, fail}, workerTimeout = 6000) {
+  const version = source?.version;
+  let length = source?.length, local, worker, transaction, cancelled = false;
+  let watchdog, sent, remaining;
+  const stale = () => !current() || source && (source.version !== version || source.length !== length);
   const timer = setTimeout(() => {
     try {
+      if (stale()) return failed();
+      if (!source) {
+        local = getText();
+        length = local.length;
+      }
+      if (replacement) transaction = beginReplace();
+      remaining = 20000 + Math.min(100000, length / 500);
       worker = new FindWorker();
-      worker.onmessage = ({data}) => {
-        if (cancelled) return;
-        if (stale()) { failed(); return; }
-        if (data.more) read();
-        else {
-          cancel();
-          finish(replacement ? data.text : data.matches);
-        }
-      };
-      worker.onerror = worker.onmessageerror = failed;
-      read();
+      worker.onmessage = receive;
+      worker.onerror = worker.onmessageerror = () => failed('findTooComplex');
+      post({type:'start', length, pattern, width, anchor, page, replacement});
     } catch { failed(); }
-  }, replacement ? 0 : 120);
+  }, page || replacement ? 0 : 120);
 
   function cancel() {
+    if (cancelled) return;
     cancelled = true;
     clearTimeout(timer);
+    clearTimeout(watchdog);
     worker?.terminate();
+    transaction?.abort();
   }
-  function failed() {
+  function failed(reason = 'documentFailed') {
     if (cancelled) return;
     cancel();
-    fail();
+    fail(reason);
   }
-  async function read() {
+  function post(data) {
+    if (cancelled) return;
+    if (stale()) return failed();
+    if (remaining <= 0) return failed('findTooComplex');
+    sent = performance.now();
+    watchdog = setTimeout(() => failed('findTooComplex'), Math.min(workerTimeout, remaining));
+    worker.postMessage(data);
+  }
+  async function read(start, size) {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(size) || start < 0 ||
+        size < 1 || size > readSize || start + size > length) throw new Error('Invalid read');
+    // A null response lets the reader verify a split surrogate on a random
+    // seek. Every other short or failed read aborts the whole operation.
+    if (source) return source.read(start, size).catch(() => null);
+    if (/[\uDC00-\uDFFF]/.test(local[start])) return null;
+    if (/[\uDC00-\uDFFF]/.test(local[start + size])) size--;
+    return local.slice(start, start + size);
+  }
+  async function receive({data}) {
+    if (cancelled) return;
+    clearTimeout(watchdog);
+    remaining -= performance.now() - sent;
     try {
-      if (stale()) { failed(); return; }
-      const text = !source ? getText() : length ? await source.read(start, Math.min(readSize, length - start)) : '';
-      if (cancelled) return;
-      const end = start + text.length;
-      if (stale() || (source && (end > length || (!text.length && start < length)))) { failed(); return; }
-      worker.postMessage({pattern, width, start, text, replacement, last:!source || end === length});
-      start = end;
+      if (stale()) return failed();
+      if (data.type === 'read') {
+        post({type:'input', text:await read(data.start, data.length)});
+      } else if (data.type === 'write') {
+        await transaction.append(data.text);
+        post({type:'written'});
+      } else if (data.type === 'done') {
+        worker.terminate();
+        worker = null;
+        const result = transaction ? await transaction.commit() : data;
+        // A commit can synchronously notify the editor, causing refresh()
+        // to retire this job. The completion still carries its new anchor.
+        transaction = null;
+        cancel();
+        finish(result);
+      } else failed(data.message === 'Invalid read' ? 'documentFailed' : 'findTooComplex');
     } catch { failed(); }
   }
   return cancel;
