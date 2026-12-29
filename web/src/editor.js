@@ -2,7 +2,8 @@ import * as monaco from 'monaco-editor/editor/editor.api';
 import 'monaco-editor/languages/definitions/markdown/register';
 import EditorWorker from 'monaco-editor/editor/editor.worker?worker';
 import {monacoTheme} from './themes.js';
-import {activeFormats, formatMarkdown} from './formatting.js';
+import {isLargeText} from './document-size.js';
+import {createFormatter} from './formatting-context.js';
 
 self.MonacoEnvironment = {getWorker: () => new EditorWorker()};
 
@@ -11,13 +12,41 @@ export function setEditorTheme(theme) {
   monaco.editor.setTheme('markdownre-preset');
 }
 
+const largeEditors = new WeakSet();
+const formatters = new WeakMap();
+function sizeOptions(large) {
+  return {
+    wordWrap: large ? 'off' : 'on',
+    maxTokenizationLineLength: large ? 4096 : 20000,
+  };
+}
+
+export function updateEditorSize(editor, large) {
+  if (largeEditors.has(editor) === large) return;
+  if (large) largeEditors.add(editor);
+  else largeEditors.delete(editor);
+  editor.updateOptions(sizeOptions(large));
+}
+
+// Only reset EOL at initialization or explicit replacement, never during edits.
+// Even single-line models must use LF on Windows for the native delta offsets.
+export function setEditorText(editor, text) {
+  editor.setValue(text);
+  editor.getModel().setEOL(monaco.editor.EndOfLineSequence.LF);
+}
+
 export function createEditor(container, theme, text) {
   setEditorTheme(theme);
+  const large = isLargeText(text);
   const editor = monaco.editor.create(container, {
     value: text, language: 'markdown', theme: 'markdownre-preset',
-    automaticLayout: true, minimap: {enabled: false}, wordWrap: 'on',
+    automaticLayout: true, minimap: {enabled: false}, ...sizeOptions(large),
     fontSize: 14, scrollBeyondLastLine: false,
   });
+  const model = editor.getModel();
+  model.setEOL(monaco.editor.EndOfLineSequence.LF);
+  if (large) largeEditors.add(editor);
+  formatters.set(model, createFormatter(model, text));
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyY, () => {
     editor.trigger('keyboard', 'redo', null);
   }, 'editorTextFocus');
@@ -27,14 +56,18 @@ export function createEditor(container, theme, text) {
 export function getActiveMarkdown(editor) {
   const model = editor.getModel(), selection = editor.getSelection();
   if (!model || !selection) return new Set();
-  return activeFormats(model.getValue(), model.getOffsetAt(selection.getStartPosition()), model.getOffsetAt(selection.getEndPosition()));
+  return formatters.get(model).active(selection);
+}
+
+export function canFormatSelection(editor) {
+  const selection = editor.getSelection();
+  return !!selection && !!formatters.get(editor.getModel())?.available(selection);
 }
 
 export function insertMarkdown(editor, kind, labels = {}) {
   const model = editor.getModel(), selection = editor.getSelection();
   if (!model || !selection) return;
-  const start = model.getOffsetAt(selection.getStartPosition()), end = model.getOffsetAt(selection.getEndPosition());
-  const edit = formatMarkdown(model.getValue(), start, end, kind, labels);
+  const edit = formatters.get(model).edit(selection, kind, labels);
   if (!edit) { editor.focus(); return; }
   const from = model.getPositionAt(edit.from), to = model.getPositionAt(edit.to);
   editor.pushUndoStop();
