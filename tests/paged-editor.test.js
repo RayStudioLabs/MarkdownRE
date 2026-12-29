@@ -108,3 +108,22 @@ test('cross-window cut waits for a successful copy and a matching version and se
   await second;
   assert.deepEqual(calls.at(-1),[a,b,'']);
 });
+
+test('an immediate paste waits for the logical undo selection, including superseded and failed reads', async () => {
+  const {page, requests} = controlled();
+  page.history('undo');
+  let pasted;
+  const task = page.waitForView().then(() => { pasted = page.window.text.slice(0, 3); });
+  const reveal = page.load(page.rows.plan(0),0);
+  requests[0].complete();
+  await flush();
+  assert.equal(pasted,undefined);
+  requests[1].complete();
+  await Promise.all([reveal,task]);
+  assert.equal(pasted,'012');
+  page.history('redo');
+  const waiting = page.waitForView();
+  requests[2].reject(new Error('injected'));
+  await assert.rejects(waiting,/unavailable/);
+  assert.equal(page.ready,false);
+});

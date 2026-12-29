@@ -107,6 +107,22 @@ const path = require('node:path');
       await page.locator('#save-file').click();
       await waitSaved(expected);
     }
+    // Start with a non-empty selection in the previous window, then undo
+    // and paste again in the same turn. Its caret belongs to the new view.
+    await focus();
+    await page.evaluate(value => {
+      const target = document.activeElement;
+      const insert = text => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData('text/plain',text);
+        target.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+      };
+      insert(value);
+      target.dispatchEvent(new KeyboardEvent('keydown',{key:'z',ctrlKey:true,bubbles:true,cancelable:true}));
+      insert('撤销后');
+      document.getElementById('save-file').click();
+    },raw);
+    await waitSaved('撤销后'+original);
     assert.deepEqual(problems,[]);
     console.log('PASS rollback, bounded paste, repeated paste, immediate typing/save and undo', stats);
   } finally {

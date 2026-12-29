@@ -127,3 +127,13 @@ test('multi-cursor paste writes one physical copy and restores repeated logical 
   verify('A\nB',book.history('undo').change);
   verify(expected,book.history('redo').change);
 });
+
+test('short paste text is physically shared even across hundreds of cursors', () => {
+  const text = 'a\n'.repeat(512), paste = 'x'.repeat(512);
+  const {book,verify} = fixture(text);
+  const changes = Array.from({length:512}, (_,i) => edit(i*2,0,paste)).reverse();
+  const change = book.change(changes);
+  assert.equal(change.append.length,paste.length);
+  verify((paste+'a\n').repeat(512),change);
+  verify(text,book.history('undo').change);
+});

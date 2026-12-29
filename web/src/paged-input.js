@@ -80,12 +80,16 @@ export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
   function enqueue(action) {
     if (!pending) return false;
     const page = getPaged();
-    track(pending.then(() => {
-      if (page === getPaged() && !page?.disposed) return action();
+    track(pending.then(async () => {
+      if (page !== getPaged() || page?.disposed) return;
+      if (page && !page.ready) await page.waitForView();
+      return action();
     }));
     return true;
   }
   async function transfer(editor, page, raw) {
+    if (page && !page.ready) await page.waitForView();
+    if (page !== getPaged() || editor !== getEditor() || page?.disposed) throw new Error('Editor changed');
     const changes = pasteRanges(editor, page);
     page ||= promote().promote();
     const timer = setTimeout(() => { progress.hidden = false; }, 180);
@@ -142,6 +146,9 @@ export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
     if (!targetsEditor(event)) return;
     if (pending && !event.isComposing) {
       const command = event.metaKey || event.ctrlKey;
+      // Holding the paste shortcut must not queue a copy of the clipboard
+      // for every keyboard repeat while a transfer is already under way.
+      if (command && event.repeat && event.key.toLowerCase() === 'v') return prevent(event);
       if (command && ['z','y'].includes(event.key.toLowerCase())) {
         const undo = event.key.toLowerCase() === 'z' && !event.shiftKey;
         enqueue(() => getPaged().command(undo ? 'undo' : 'redo'));
@@ -180,8 +187,7 @@ export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
     error.hidden = true;
     if (enqueue(() => transfer(editor, getPaged(), raw))) return prevent(event);
     const page = getPaged();
-    if (page && !page.ready) { prevent(event); return; }
-    if (raw.length > writeSize) {
+    if ((page && !page.ready) || raw.length > writeSize) {
       prevent(event);
       track(transfer(editor, page, raw));
       return;

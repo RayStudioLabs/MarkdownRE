@@ -244,7 +244,22 @@ export class PagedEditor {
     if (document.hidden) { this.frame = -1; queueMicrotask(update); }
     else this.frame = requestAnimationFrame(update);
   }
-  async load(area, top, current = () => true) {
+  load(area, top, current) {
+    const task = this.loadWindow(area, top, current);
+    this.viewTask = task;
+    const clear = () => { if (this.viewTask === task) this.viewTask = null; };
+    task.then(clear, clear);
+    return task;
+  }
+  // History updates the logical selection before its new Monaco window is
+  // mounted. Never derive a follow-up edit from the preceding projection.
+  async waitForView() {
+    while (!this.ready) {
+      if (!this.viewTask || this.source.error || this.disposed) throw new Error('Editor window unavailable');
+      await this.viewTask;
+    }
+  }
+  async loadWindow(area, top, current = () => true) {
     const request = ++this.request, version = this.source.version;
     const moving = top == null;
     if (moving) this.moving = request;

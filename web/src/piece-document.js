@@ -224,7 +224,7 @@ export class PieceDocument {
   change(changes, {group = false, now = Date.now(), before, after, lineText} = {}) {
     if (!this.ready || !changes.length) throw new Error('Document index not ready');
     const pieces = [], parts = [];
-    const shared = changes.length > 1 && changes[0].text?.length >= 1024 &&
+    const shared = changes.length > 1 && changes[0].text?.length > 0 &&
       changes.every(edit => edit.text === changes[0].text);
     let cursor = 0, added = 0, delta = 0;
     for (let i = changes.length - 1; i >= 0; i--) {

@@ -89,10 +89,16 @@ const path = require('node:path');
     await count('1 / 1000000');
     await query.press('Shift+Enter');
     await count('1000000 / 1000000');
-    await page.waitForFunction(() => Number(document.getElementById('editor').dataset.firstLine) > 99000);
+    await page.waitForFunction(length => {
+      const editor = document.getElementById('editor');
+      return +editor.dataset.end === length && editor.querySelector('.find-current')?.getBoundingClientRect().width > 0;
+    },original.length);
     await query.press('Enter');
     await count('1 / 1000000');
-    await page.waitForFunction(() => document.getElementById('editor').dataset.firstLine === '1');
+    await page.waitForFunction(() => {
+      const editor = document.getElementById('editor');
+      return +editor.dataset.start === 0 && editor.querySelector('.find-current')?.getBoundingClientRect().width > 0;
+    });
     await replaceAndUndo('$2$<letter>', '9x', 3);
     assert.equal(await page.evaluate(() => window.replacementJobs), 2);
 
@@ -139,6 +145,16 @@ const path = require('node:path');
     assert.ok((await fs.readFile(file, 'utf8')) === original);
     assert.deepEqual(errors, []);
     console.log('PASS 1M literal/regex replacements, single undo, stale results after close, query/template change, layout switch and typing');
+  } catch (error) {
+    console.error(errors, await page.evaluate(() => {
+      const editor = document.getElementById('editor');
+      return {source:{...editor.dataset}, busy:editor.getAttribute('aria-busy'),
+        count:document.getElementById('find-count').innerText,
+        selected:[...editor.querySelectorAll('.find-current')].map(e=>e.textContent.slice(0,30)),
+        last:[...editor.querySelectorAll('.view-line')].slice(-3).map(e=>e.textContent.slice(-50)),
+        problem:document.getElementById('source-message').textContent};
+    }).catch(() => null));
+    throw error;
   } finally {
     await app.evaluate(({dialog}) => {dialog.showMessageBox = async () => ({response:2});}).catch(() => {});
     await app.close();
