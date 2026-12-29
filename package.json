@@ -1,6 +1,6 @@
 {
   "name": "markdownre",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Markdown reader and editor for Windows, Linux and macOS",
   "scripts": {
     "build": "vite build",
