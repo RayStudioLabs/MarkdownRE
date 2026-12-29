@@ -9,6 +9,19 @@ const wrappers = {bold: '**', italic: '*', strike: '~~', code: '`'};
 const blockTypes = {codeblock: 'code', mathblock: 'math', table: 'table', rule: 'thematicBreak'};
 const lineKinds = ['h1', 'h2', 'h3', 'quote', 'bullet', 'ordered', 'task'];
 
+// The toolbar asks for the same excerpt on cursor moves and before commands.
+// Cache just one bounded syntax tree, never a whole long document.
+let previousText, previousTree;
+function parseExcerpt(text) {
+  if (text === previousText) return previousTree;
+  const tree = parser.parse(text);
+  if (text.length <= 8192) {
+    previousText = text;
+    previousTree = tree;
+  }
+  return tree;
+}
+
 function nodesAt(text, start, end) {
   const matches = [];
   function visit(node) {
@@ -21,7 +34,7 @@ function nodesAt(text, start, end) {
     matches.push(node);
     for (const child of node.children || []) visit(child);
   }
-  visit(parser.parse(text));
+  visit(parseExcerpt(text));
   return matches;
 }
 function lineInfo(text, offset) {
@@ -49,8 +62,7 @@ function emptyInline(text, start, end, kind) {
     return {start: start - marker.length, end: start + marker.length, marker};
   return null;
 }
-export function activeFormats(text, start, end = start) {
-  const nodes = nodesAt(text, start, end);
+export function activeFormats(text, start, end = start, nodes = nodesAt(text, start, end)) {
   const active = new Set();
   for (const [kind, type] of Object.entries(inlineTypes)) {
     if (nodes.some(n => n.type === type) || (!inLiteral(nodes) && emptyInline(text, start, end, kind))) active.add(kind);
@@ -164,7 +176,7 @@ function insertTable(text, offset, nodes, labels) {
 }
 export function formatMarkdown(text, start, end, kind, labels = {}) {
   const nodes = nodesAt(text, start, end);
-  const active = activeFormats(text, start, end);
+  const active = activeFormats(text, start, end, nodes);
   const currentBlock = [...nodes].reverse().find(n => n.type === 'code' || n.type === 'math');
 
   if (lineKinds.includes(kind)) {
@@ -261,6 +273,11 @@ export function formatMarkdown(text, start, end, kind, labels = {}) {
       const raw = text.slice(a, b), newline = raw.indexOf('\n'), closing = raw.lastIndexOf('\n');
       if (newline < 0 || closing <= newline) return null;
       const closingLine = raw.slice(closing + 1);
+      // An unclosed fence or an indented code block has no final delimiter.
+      // Do not mistake its last line of content for a removable marker.
+      const opening = raw.match(/^(`{3,}|~{3,}|[$]{2,})/)?.[0];
+      const ending = closingLine.match(/^[\t >]*(`{3,}|~{3,}|[$]{2,})[ \t]*$/)?.[1];
+      if (!opening || !ending || opening[0] !== ending[0] || opening.length > ending.length) return null;
       const closingPrefix = closingLine.match(/^[\t >]*/)?.[0] || '';
       const rawContent = raw.slice(newline + 1, closing);
       const firstPrefix = closingPrefix && rawContent.startsWith(closingPrefix) ? closingPrefix.length : 0;
