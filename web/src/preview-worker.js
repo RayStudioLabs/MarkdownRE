@@ -1,6 +1,6 @@
 import {excessiveNesting} from './markdown-blocks.js';
 import {renderMarkdown} from './render.js';
-import {indexMarkdown, pageInput, streamIndex} from './preview-index.js';
+import {applyPagePatch, checkPagePatch, indexMarkdown, pageInput, streamIndex} from './preview-index.js';
 
 let source = '', version = -1, index, stream;
 const cache = new Map();
@@ -29,7 +29,7 @@ function sendIndex(id) {
   index.pages = index.pages.filter(page => !page.hidden);
   if (index.pages.length) self.postMessage({type:'index', id, pages:index.pages, headings:index.headings});
   else self.postMessage({type:'preview', id, html:'', spans:[]});
-  index.headings = [];
+  index.headings = null;
 }
 
 // Keep only a few recently parsed fragments. Exact input, including synthetic
@@ -80,6 +80,15 @@ self.onmessage = async ({data}) => {
           self.postMessage({type:'first', id, ...first});
         } else self.postMessage({type:'next', id});
       }
+    } else if (type === 'patch') {
+      const patch = data.base === version && !stream && index && checkPagePatch(index.pages, data.plan, data.raw);
+      if (!patch) {
+        self.postMessage({type:'resync', id});
+        return;
+      }
+      applyPagePatch(index, patch);
+      version = id;
+      self.postMessage({type:'patch', id, patch});
     } else if (type === 'document') {
       version = id;
       stream = null;

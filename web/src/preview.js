@@ -1,5 +1,6 @@
 import PreviewWorker from './preview-worker.js?worker';
 import {PreviewPages, setPreviewHTML} from './preview-pages.js';
+import {planPagePatch} from './preview-index.js';
 import {syncPreviewScroll} from './scroll-sync.js';
 import {readSize} from './document-source.js';
 
@@ -38,12 +39,12 @@ function renderer() {
 
 export function createPreview({element, getText, getRange, getSource, getBase, onReady, onPage, onError}) {
   let worker, pages, timer, version = 0;
-  let job, running = false, indexed = false, changes = null;
+  let job, running = false, indexed = false, changes = null, diskBase = null;
   function stop() {
     clearTimeout(timer);
     worker?.close();
     worker = null;
-    job = changes = null;
+    job = changes = diskBase = null;
     indexed = false;
     pages?.dispose();
     pages = null;
@@ -54,6 +55,12 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
   async function run(data) {
     const source = getSource();
     if (data.type === 'document' && source) {
+      if (data.plan) {
+        const {id, base, plan} = data;
+        const raw = await source.read(plan.from, plan.to - plan.from);
+        if (id !== version) return;
+        return worker.run({type:'patch', id, base, plan, raw});
+      }
       let start = 0, result;
       while (start < source.length && data.id === version) {
         const text = await source.read(start, Math.min(readSize, source.length - start));
@@ -90,12 +97,17 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
       if (data.id !== version) return;
       if (result.type === 'resync') {
         changes = null;
-        job = {id:version, large:true};
-      } else if (result.type === 'index') {
+        job = {id:version, large:true, length:data.length};
+      } else if (result.type === 'index' || result.type === 'patch') {
         indexed = true;
         changes ||= [];
-        pages ||= new PreviewPages(element, requestPage, onPage);
-        pages.setIndex(result.pages, result.headings);
+        const source = getSource();
+        if (source) diskBase = {id:version, source, sourceVersion:source.version, length:source.length};
+        if (result.type === 'patch') pages.patch(result.patch);
+        else {
+          pages ||= new PreviewPages(element, requestPage, onPage);
+          pages.setIndex(result.pages, result.headings);
+        }
         onReady([], pages);
       } else if (result.type === 'page') {
         pages.loaded(result.number, result, getBase());
@@ -107,10 +119,13 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
         onReady(result.spans, null);
       }
     } catch (error) {
+      // A superseded page read may be rejected by the disk source before
+      // reaching the worker. Its complete structural index is still valid.
+      if (data.id !== version && data.type === 'page' && data.page && data.raw == null) return;
       worker?.close();
       worker = null;
       indexed = false;
-      changes = null;
+      changes = diskBase = null;
       if (data.id !== version) return;
       if (data.type === 'page') {
         // An exceptional fragment must not prevent viewing the rest of the
@@ -141,10 +156,17 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
     timer = null;
     if (!job || running) return;
     const data = {type:'document', ...job};
-    if (!getSource()) {
+    const source = getSource();
+    // The worker's preview ID and the host's edit version advance separately.
+    if (source && diskBase?.source === source && changes && source.version === diskBase.sourceVersion + changes.length) {
+      data.base = diskBase.id;
+      data.plan = planPagePatch(pages.pages, changes, diskBase.length, source.length);
+    } else if (!source) {
       if (data.large && indexed && changes) data.changes = changes;
       else data.text = getText();
     }
+    // Only a current, completed worker response can establish a new base.
+    diskBase = null;
     changes = data.large ? [] : null;
     indexed = data.large;
     job = null;
@@ -168,7 +190,16 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
       }
       // Each batch is one Monaco event with a shared base. Bound the work
       // when many edits arrive during a single preview debounce interval.
-      if (!large || !edits || !changes || changes.length >= 32 || changes.length * length > 32 * 1024 * 1024) changes = null;
+      if (!large || !edits || !changes || changes.length >= 32) changes = null;
+      else if (getSource()) {
+        // Disk patches need only offsets. Do not hold a large pasted string
+        // in the debounce queue while the native cache accepts the write.
+        if (!diskBase || edits.length !== 1) changes = null;
+        else {
+          const {rangeOffset:start, rangeLength, text} = edits[0];
+          changes.push({start, end:start + rangeLength, delta:text.length - rangeLength});
+        }
+      } else if (changes.length * length > 32 * 1024 * 1024) changes = null;
       else changes.push(edits);
       job = {id, large, length};
       element.setAttribute('aria-busy', 'true');

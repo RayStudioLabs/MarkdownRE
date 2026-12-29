@@ -1,4 +1,4 @@
-import {atOrBefore} from './preview-index.js';
+import {applyPagePatch, atOrBefore} from './preview-index.js';
 import {indexPreview, visibleOffsets} from './find-preview.js';
 import {localImageURL} from './image-path.js';
 
@@ -67,6 +67,16 @@ export class PreviewPages {
       node.spans = node.domIndex = null;
     }
     this.pendingLine = null;
+    this.update();
+  }
+  patch(change) {
+    applyPagePatch(this, change);
+    for (const [number, node] of this.nodes) {
+      if (number === change.number) {
+        node.ready = false;
+        node.spans = node.domIndex = null;
+      } else if (number > change.number && node.ready) node.offset += change.delta;
+    }
     this.update();
   }
   measure() {

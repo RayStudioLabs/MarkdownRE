@@ -31,11 +31,12 @@ const normalizeLabel = label => label.trim().replace(/\s+/g, ' ').toLowerCase();
 // half-open contiguous source ranges. No text or syntax trees are kept per row.
 export function createPageIndex() {
   const pages = [], headings = [], definitions = new Map();
-  let offset = 0, line = 1, start = 0, first = 1;
+  let offset = 0, line = 1, start = 0, first = 1, contextLine = 0;
   let fence, html, table, prefix = '', previous = '', previousStart = 0;
   function flush(end, last, extra) {
     if (end > start) {
-      pages.push({from:start, to:end, line:first, last, ...(prefix ? {prefix} : {}), ...extra});
+      pages.push({from:start, to:end, line:first, last, ...(prefix ? {prefix} : {}),
+        ...(contextLine >= first ? {context:true} : {}), ...extra});
       start = end;
       first = last + 1;
       prefix = '';
@@ -53,6 +54,10 @@ export function createPageIndex() {
     const tight = line - first >= maxLines || end - start > maxPageChars;
     const enough = line - first >= targetLines || offset - start >= targetChars;
     const marker = html || continued ? null : scanFence(value, fence?.marker);
+    // A page that can affect parsing outside its own bounds must not be
+    // reindexed in isolation. Remember the line because flush can move the
+    // previous line (a table or Setext header) onto the following page.
+    if (marker || fence || table || continued || more || raw.length > maxPageChars) contextLine = line;
     if (fence && !continued && marker !== fence.marker && !marker?.closed) {
       // An outdent or the end of a quote can close its contained block.
       if (fence.split) splitFence(offset, line - 1);
@@ -66,6 +71,7 @@ export function createPageIndex() {
       }
     }
     if (html) {
+      contextLine = line;
       // Never feed part of a comment, script or literal HTML body back to
       // Markdown as a fresh document. A hidden range costs no viewport space.
       const close = html.close.exec(value);
@@ -123,6 +129,7 @@ export function createPageIndex() {
       const delimiter = previous.includes('|') && value.includes('|') &&
         /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?$/.test(value.trimEnd());
       const setext = previous.trim() && !table && /^ {0,3}(=+|-+)[ \t]*$/.exec(value);
+      if (delimiter || setext) contextLine = line;
       if (table && (!value.includes('|') || blank || marker || heading)) table = null;
       if (tight || (enough && (marker || heading))) {
         // A delimiter must stay with its header. Continued tables repeat the
@@ -145,6 +152,7 @@ export function createPageIndex() {
         // pages. Never inject arbitrary trailing Markdown as a definition.
         const def = /^ {0,3}\[([^\[\]^]{1,999})\]:[ \t]+(?:<[^<>\n]*>|[^\s<>]+)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*$/.exec(value);
         if (def && value.length <= 4096) {
+          contextLine = line;
           const key = normalizeLabel(def[1]);
           if (!definitions.has(key)) definitions.set(copyText(key), {offset, text:copyText(value)});
         }
@@ -197,6 +205,78 @@ export function streamIndex() {
 
 export function indexMarkdown(text) {
   return streamIndex().append(text, true);
+}
+
+const independent = page => !(page.context || page.literal || page.hidden || page.prefix);
+
+// Re-read one edited page with at most one unchanged page on each side.
+// Those neighbors let the normal indexer check the real split points, even
+// when the first or last line of a page is changed into a heading.
+export function planPagePatch(pages, changes, oldLength, length) {
+  if (!pages.length || !changes?.length) return;
+  const number = atOrBefore(pages, changes[0].start, p => p.from);
+  const page = pages[number];
+  let delta = 0;
+  for (const change of changes) {
+    // Each event is relative to the result of the preceding event.
+    if (change.start < page.from || change.end > page.to + delta) return;
+    delta += change.delta;
+  }
+  const size = page.to - page.from + delta;
+  if (size <= 0 || size > maxPageChars || oldLength + delta !== length) return;
+  const first = Math.max(0, number - 1), last = Math.min(pages.length - 1, number + 1);
+  for (let i = first; i <= last; i++) {
+    if (!independent(pages[i])) return;
+    // Hidden HTML can leave gaps in the visible index.
+    if (i > first && (pages[i-1].to !== pages[i].from || pages[i-1].last + 1 !== pages[i].line)) return;
+  }
+  const from = pages[first].from, to = pages[last].to + delta;
+  if ((number === 0 && from !== 0) || (number === pages.length - 1 && to !== length)) return;
+  return {number, first, last, from, to, delta};
+}
+
+export function checkPagePatch(pages, plan, raw) {
+  const {number, first, last, from, to, delta} = plan;
+  if (raw.length !== to - from) return;
+  const local = indexMarkdown(raw), shift = pages[first].line - 1;
+  if (local.pages.length !== last - first + 1) return;
+  for (let i = first; i <= last; i++) {
+    const old = pages[i], next = local.pages[i - first];
+    if (!independent(next) || next.line + shift !== old.line || next.last + shift !== old.last ||
+        next.from + from !== old.from + (i > number ? delta : 0) ||
+        next.to + from !== old.to + (i >= number ? delta : 0)) return;
+  }
+  const page = pages[number];
+  const headings = local.headings.map(h => ({...h, line:h.line + shift}))
+    .filter(h => h.line >= page.line && h.line <= page.last);
+  return {number, delta, headings};
+}
+
+// The worker owns definitions, the view owns the outline. Applying the same
+// delta in both places keeps large heading and page lists off the message bus.
+export function applyPagePatch(index, {number, delta, headings}) {
+  const page = index.pages[number];
+  if (delta) {
+    if (index.definitions) {
+      index.length += delta;
+      for (const def of index.definitions.values()) if (def.offset >= page.to) def.offset += delta;
+    }
+    page.to += delta;
+    for (let i = number + 1; i < index.pages.length; i++) {
+      const next = index.pages[i];
+      next.from += delta;
+      next.to += delta;
+      if (next.bodyFrom != null) next.bodyFrom += delta;
+      if (next.bodyTo != null) next.bodyTo += delta;
+    }
+  }
+  const list = index.headings;
+  if (list) {
+    const start = list.length && list[0].line < page.line ? atOrBefore(list, page.line - 1, h => h.line) + 1 : 0;
+    let end = start;
+    while (end < list.length && list[end].line <= page.last) end++;
+    list.splice(start, end - start, ...headings);
+  }
 }
 
 export function pageInput(page, raw, definitions) {
