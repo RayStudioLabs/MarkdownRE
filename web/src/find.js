@@ -10,7 +10,7 @@ function matchesIn(text, pattern, offset = 0) {
   }));
 }
 
-export function setupFind({getEditor, getLayout, translate, getPages, getText, getSource, isLarge}) {
+export function setupFind({getEditor, getLayout, translate, getPages, getText, getSource, getPaged = () => null, isLarge}) {
   const panel = byId('find-panel'), preview = byId('preview'), query = byId('find-query');
   const toggle = byId('toggle-replace'), row = byId('replace-row'), field = byId('replace-value');
   const openButton = byId('open-find'), count = byId('find-count');
@@ -18,14 +18,15 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
   const one = byId('replace-one'), all = byId('replace-all');
   const caseButton = byId('find-case'), regexButton = byId('find-regex');
   const pressed = button => button.getAttribute('aria-pressed') === 'true';
-  const canEdit = () => getLayout() !== 'preview' && !!getEditor();
+  const canEdit = () => getLayout() !== 'preview' && !!getEditor() && !!getSource() === !!getPaged();
   let hits = [], current = 0, invalid = false;
   let spans = [], domIndex, previewCurrent = false;
-  let decoration, fallbackRange, pinnedTop;
-  let cancelSearch, cancelReplace, positions, longPattern, searchFailed;
+  let decoration, decorationOwner, fallbackRange, pinnedTop, navigation = 0, revealing = false;
+  let cancelSearch, cancelReplace, positions, longPattern, searchFailed, searchedSource, searchedVersion;
+  const fresh = () => getSource() === searchedSource && searchedSource?.version === searchedVersion;
   const size = () => positions ? positions.length / 2 : hits.length;
   const hitAt = i => positions ? {start:positions[2*i], end:positions[2*i+1]} : hits[i];
-  const active = () => current < size() ? hitAt(current) : null;
+  const active = () => current < size() && fresh() ? hitAt(current) : null;
 
   function clearHighlight() {
     window.CSS?.highlights?.delete('markdownre-find');
@@ -74,7 +75,7 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
         }
         rect = range.getBoundingClientRect();
       }
-    } else if (scroll && canEdit() && !pages) {
+    } else if (scroll && canEdit() && !pages && !getPaged()) {
       // Markdown syntax, URLs and other source-only hits belong to their block.
       const line = getEditor().getModel().getPositionAt(hit.start).lineNumber;
       let target;
@@ -93,20 +94,54 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
     return {startLineNumber:from.lineNumber, startColumn:from.column, endLineNumber:to.lineNumber, endColumn:to.column};
   }
 
-  function show(scroll) {
-    displayCount();
+  function mark(editor, range) {
     decoration?.clear();
+    if (!range) return;
+    if (decorationOwner !== editor) {
+      decorationOwner = editor;
+      decoration = editor.createDecorationsCollection();
+    }
+    decoration.set([{range, options:{className:'find-current'}}]);
+  }
+  function windowChanged() {
+    // Scrolling loaded another local model. Keep the existing result list and
+    // scroll position, and redraw a hit only if it falls inside that model.
+    const hit = active(), paged = getPaged();
+    if (!panel.hidden && canEdit() && paged) mark(getEditor(), hit && paged.range(hit.start, hit.end));
+  }
+  async function reveal(editor, paged, hit) {
+    const id = navigation;
+    const current = () => id === navigation && !panel.hidden && !byId('app').inert && canEdit() &&
+      getEditor() === editor && getPaged() === paged && fresh();
+    revealing = true;
+    try {
+      const range = await paged.reveal(hit.start, hit.end, current);
+      if (!current() || !range) return;
+      mark(editor, range);
+      pinnedTop = editor.getScrollTop();
+    } catch {
+      if (current()) { searchFailed = true; displayCount(); }
+    } finally {
+      if (id === navigation) revealing = false;
+    }
+  }
+  function show(scroll) {
+    navigation++;
+    revealing = false;
+    displayCount();
     pinnedTop = undefined;
-    if (canEdit() && active()) {
-      const editor = getEditor(), range = modelRange(active());
-      decoration ||= editor.createDecorationsCollection();
-      decoration.set([{range, options:{className:'find-current'}}]);
-      if (scroll) {
+    const hit = active();
+    if (canEdit() && hit) {
+      const editor = getEditor(), paged = getPaged();
+      const range = paged ? paged.range(hit.start, hit.end) : modelRange(hit);
+      mark(editor, range);
+      if (scroll && paged) reveal(editor, paged, hit);
+      else if (scroll) {
         editor.setSelection(range);
         editor.revealRangeInCenter(range, 1); // Monaco ScrollType.Immediate
         pinnedTop = editor.getScrollTop();
       }
-    }
+    } else decoration?.clear();
     previewMatch(scroll);
   }
 
@@ -116,6 +151,8 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
     cancelSearch?.();
     cancelSearch = positions = longPattern = null;
     searchFailed = false;
+    searchedSource = getSource();
+    searchedVersion = searchedSource?.version;
     hits = [];
     invalid = false;
     if (query.value) {
@@ -123,12 +160,13 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
       let pattern;
       try { pattern = new RegExp(source, pressed(caseButton) ? 'gmu' : 'gimu'); }
       catch { invalid = true; }
-      if (pattern && isLarge() && (canEdit() || previewCurrent)) {
+      if (pattern && (searchedSource || isLarge()) && (canEdit() || previewCurrent)) {
         longPattern = pattern;
         cancelSearch = runFind({
-          getText, source:getSource(), pattern, width:pressed(regexButton) ? 0 : query.value.length,
+          getText, source:searchedSource, pattern, width:pressed(regexButton) ? 0 : query.value.length,
           finish(matches) {
             cancelSearch = null;
+            if (!fresh()) { displayCount(); return; }
             positions = matches;
             let lo = 0, hi = size();
             while (lo < hi) {
@@ -181,13 +219,17 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
     query.select();
   }
   function close(restoreFocus = true) {
+    navigation++;
+    revealing = false;
     stopReplacement();
     cancelSearch?.();
     cancelSearch = positions = longPattern = null;
     panel.hidden = true;
+    searchedSource = searchedVersion = undefined;
     openButton.setAttribute('aria-expanded', 'false');
     clearHighlight();
     decoration?.clear();
+    decoration = decorationOwner = null;
     pinnedTop = undefined;
     hits = [];
     domIndex = null;
@@ -211,24 +253,40 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
   }
 
   function replace(replaceAll) {
-    if (cancelReplace || !canEdit() || panel.hidden || row.hidden || !active()) return;
-    const editor = getEditor();
+    if (cancelReplace || !canEdit() || panel.hidden || row.hidden || byId('app').inert || !active()) return;
+    const editor = getEditor(), paged = getPaged(), source = getSource(), hit = active();
     const regex = pressed(regexButton), template = field.value;
-    if (replaceAll && positions) {
-      const model = editor.getModel(), version = model.getVersionId();
+    const anchor = text => replaceAll ? 0 : hit.start + text.length + (hit.start === hit.end ? 1 : 0);
+    function submit(text) {
+      if (paged) {
+        const applied = replaceAll ? paged.replace(0, source.length, text) : paged.replace(hit.start, hit.end, text);
+        if (applied) refresh({anchor:anchor(text), scroll:true});
+      } else {
+        const range = replaceAll ? editor.getModel().getFullModelRange() : modelRange(hit);
+        commit(editor, [{range, text, forceMoveMarkers:true}], anchor(text));
+      }
+    }
+    // A literal single match is already known precisely, even if it spans
+    // windows. There's no need to read the document to replace it.
+    if (!replaceAll && !regex) { submit(template); return; }
+    if (positions) {
+      const model = paged ? null : editor.getModel();
+      const version = paged ? source.version : model.getVersionId();
       const pattern = longPattern;
       searchFailed = false;
       cancelReplace = runFind({
-        getText, pattern, replacement:{template, regex},
+        getText, source, pattern, width:regex ? 0 : query.value.length,
+        replacement:{template, regex, hit:replaceAll ? null : hit},
         finish(text) {
           cancelReplace = null;
           displayCount();
-          // Never apply a stale snapshot, including after an undo, a reload
-          // dialog, a layout switch or a change of the replacement template.
+          // Loading a new window changes the local model without editing
+          // the document. Check the logical source version for paged files.
           if (panel.hidden || row.hidden || byId('app').inert || !canEdit() || getEditor() !== editor ||
-              editor.getModel() !== model || model.getVersionId() !== version ||
+              getPaged() !== paged || getSource() !== source ||
+              (paged ? source.version !== version : editor.getModel() !== model || model.getVersionId() !== version) ||
               pattern !== longPattern || template !== field.value) return;
-          commit(editor, [{range:model.getFullModelRange(), text, forceMoveMarkers:true}], 0);
+          submit(text);
         },
         fail() { cancelReplace = null; searchFailed = true; displayCount(); }
       });
@@ -237,16 +295,9 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
     }
 
     const replacement = compileReplacement(template, regex);
-    const edits = (replaceAll ? hits : [active()]).map(hit => {
-      let match = hit.match;
-      if (longPattern && regex) {
-        longPattern.lastIndex = hit.start;
-        match = longPattern.exec(getText());
-      }
-      return {range:modelRange(hit), text:replacement(match), forceMoveMarkers:true};
-    });
-    const anchor = active().start + edits[0].text.length + (active().start === active().end ? 1 : 0);
-    commit(editor, edits, replaceAll ? 0 : anchor);
+    if (!replaceAll) { submit(replacement(hit.match)); return; }
+    const edits = hits.map(hit => ({range:modelRange(hit), text:replacement(hit.match), forceMoveMarkers:true}));
+    commit(editor, edits, 0);
   }
 
   field.oninput = stopReplacement;
@@ -277,7 +328,7 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
   }, true);
 
   return {
-    open, close, layoutChanged, displayCount,
+    open, close, layoutChanged, displayCount, windowChanged,
     contentChanged() { previewCurrent = false; refresh(); },
     previewHidden() {
       clearHighlight();
@@ -294,10 +345,10 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
       previewCurrent = true;
       if (panel.hidden) return;
       if (getLayout() === 'preview') refresh({scroll:true});
-      else previewMatch(pinnedTop !== undefined);
+      else previewMatch(revealing || pinnedTop !== undefined);
     },
     ownsPreviewScroll() {
-      return pinnedTop !== undefined && getEditor()?.getScrollTop() === pinnedTop;
+      return revealing || (pinnedTop !== undefined && getEditor()?.getScrollTop() === pinnedTop);
     },
     editorScrolled() {
       if (getEditor()?.getScrollTop() !== pinnedTop) pinnedTop = undefined;
