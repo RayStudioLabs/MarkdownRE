@@ -67,3 +67,38 @@ test('long tables repeat the header for rendering only, and long lines split bet
   assert.equal(indexed.headings.at(-1).line, 2);
   assert.ok(indexed.pages.slice(0, -1).every(p => p.literal));
 });
+
+test('comments, scripts and raw HTML never activate Markdown across page boundaries', async () => {
+  for (const [open, close, hidden] of [['<!--','-->',true], ['<script type="text/javascript">','</script>',true],
+    ['<template>', '</template>', true], ['<style>','</style>',false], ['<textarea>','</textarea>',false], ['<pre>','</pre>',false]]) {
+    const body = 'muted\n\n'.repeat(90) + '# Nonvisible\n\n![hidden](https://example.invalid/p.png)\n\n' +
+      '[private]: https://example.invalid/\n' + 'muted\n\n'.repeat(90);
+    const text = '# Before\n\n' + open + '\n' + body + close + ' tail\n\n# After';
+    const {pages, headings, definitions} = verify(text);
+    const inputs = pages.map(p => pageInput(p, text.slice(p.from, p.to), definitions));
+    assert.deepEqual(headings.map(h => h.title), ['Before','After']);
+    assert.equal(definitions.size, 0);
+    if (hidden) assert.ok(!inputs.some(p => p.text.includes('Nonvisible')));
+    assert.ok(inputs.some(p => p.text.includes('tail')));
+    for (const input of inputs.filter(p => !p.literal)) {
+      assert.doesNotMatch(await renderMarkdown(input.text), /<img|Nonvisible/);
+    }
+  }
+  const text = '<!--\n' + 'A'.repeat(maxPageChars - 1) + '😀'.repeat(40000) + '\n# hidden';
+  assert.ok(verify(text).pages.every(page => page.hidden));
+});
+
+test('list and quote fences spanning pages keep their Markdown examples inert', async () => {
+  for (const [open, indent] of [['- ~~~','  '], ['> ~~~','> '], ['> - ~~~','>   '], ['1. ~~~','   ']]) {
+    const text = open + '\n' + (indent+'code\n').repeat(172) + indent +
+      '![hidden](https://example.invalid/photo.png)\n' + indent + '# fake\n' + indent + '~~~\n# Real\n';
+    const {pages, headings, definitions} = verify(text);
+    assert.deepEqual(headings.map(h => h.title), ['Real']);
+    for (const page of pages) {
+      const input = pageInput(page, text.slice(page.from, page.to), definitions);
+      if (!input.literal) assert.doesNotMatch(await renderMarkdown(input.text), /<img/);
+    }
+  }
+  const implicit = '> ~~~\n' + '> code\n'.repeat(160) + '# outside\n';
+  assert.deepEqual(verify(implicit).headings.map(h => h.title), ['outside']);
+});

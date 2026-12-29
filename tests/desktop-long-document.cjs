@@ -108,6 +108,38 @@ function fixture() {
     await waitText('New title');
     await scroll(1);
     await waitText('Last page!');
+    // The last pages render much taller than their initial height estimates.
+    // Reaching the bottom must reveal the final heading even after measurement.
+    const dense = Array.from({length:6400}, (_, i) => '# Heading ' + String(i).padStart(4, '0')).join('\n');
+    await fs.writeFile(file, dense);
+    await page.locator('#reload-file').click();
+    await page.waitForFunction(() => !document.getElementById('app').inert);
+    await scroll(0);
+    await waitText('Heading 0000');
+    await page.locator('#outline-toggle').click();
+    await page.waitForSelector('#outline-list.paged .outline-entry');
+    assert.ok(await page.locator('#outline-list .outline-entry').count() < 100);
+    await page.locator('#outline-list').evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await page.locator('#outline-list .outline-entry[data-index="6399"]').waitFor();
+    await page.locator('#outline-close').click();
+    await scroll(1);
+    await page.waitForFunction(() => {
+      const el = document.querySelector('#preview');
+      const target = [...el.querySelectorAll('h1')].find(n => n.textContent === 'Heading 6399');
+      return target && target.getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom + 1 &&
+        Math.abs(el.scrollHeight - el.scrollTop - el.clientHeight) <= 1;
+    });
+    const print = '# Print start\n\n' + '\n'.repeat(1600) + '## Print between\n\n' + '\n'.repeat(1600) + '# Print end';
+    await fs.writeFile(file, print);
+    await page.locator('#reload-file').click();
+    await page.waitForFunction(() => !document.getElementById('app').inert);
+    await scroll(0);
+    await waitText('Print start');
+    assert.ok(!(await preview.innerText()).includes('Print end'));
+    const html = await page.evaluate(() => window.preparePDFExport());
+    assert.match(html, /Print start[\s\S]+Print between[\s\S]+Print end/);
+    assert.doesNotMatch(html, /class="preview-page"/);
+    console.log('PASS virtual outline, dense final page, complete export beyond the viewport');
     await fs.writeFile(file, '# Small again');
     await page.locator('#reload-file').click();
     await waitText('Small again');

@@ -58,7 +58,17 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
       while (start < source.length && data.id === version) {
         const text = await source.read(start, Math.min(readSize, source.length - start));
         if (data.id !== version) break;
-        result = await worker.run({type:'chunk', id:data.id, text, first:!start, last:start + text.length === source.length});
+        const chunk = {type:'chunk', id:data.id, text, first:!start, last:start + text.length === source.length};
+        try {
+          result = await worker.run(chunk);
+        } catch (error) {
+          if (start || data.id !== version || chunk.last) throw error;
+          // If the optional first screen timed out, retry the structural
+          // pass on its own. Pages have independent timeouts and fallbacks.
+          worker.close();
+          worker = renderer();
+          result = await worker.run({...chunk, skipFirst:true});
+        }
         if (result.type === 'first' && data.id === version && !pages) setPreviewHTML(element, result, getBase());
         start += text.length;
       }
@@ -156,8 +166,10 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
         onReady([], null);
         return;
       }
-      if (!large || !edits || !changes || changes.length + edits.length > 512) changes = null;
-      else changes.push(...edits);
+      // Each batch is one Monaco event with a shared base. Bound the work
+      // when many edits arrive during a single preview debounce interval.
+      if (!large || !edits || !changes || changes.length >= 32 || changes.length * length > 32 * 1024 * 1024) changes = null;
+      else changes.push(edits);
       job = {id, large, length};
       element.setAttribute('aria-busy', 'true');
       if (immediate) dispatch();

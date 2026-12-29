@@ -83,11 +83,16 @@ export class PreviewPages {
     const n = this.numberAt(y), page = this.pages[n];
     return Math.min(page.last, page.line + Math.floor((y - this.positions[n]) / this.heights[n] * (page.last - page.line + 1)));
   }
-  update() {
+  atEnd() {
+    const el = this.element;
+    return el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
+  }
+  update(keepBottom = false) {
     const el = this.element;
     if (!this.pages?.length || !el.clientHeight) return;
     const padding = this.offset(), y = Math.max(0, el.scrollTop - padding);
-    const atEnd = el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
+    const atEnd = keepBottom || this.atEnd() ||
+      (el.scrollTop > 0 && el.scrollTop + el.clientHeight >= this.positions[this.pages.length] + padding - 1);
     const anchor = this.numberAt(y);
     const within = (y - this.positions[anchor]) / this.heights[anchor];
     let changed = false;
@@ -139,6 +144,9 @@ export class PreviewPages {
     else el.removeAttribute('aria-busy');
   }
   loaded(n, result, base) {
+    // Replacing an estimated spacer with taller real content changes
+    // scrollHeight synchronously. Remember the reader's intent first.
+    const keepBottom = this.atEnd();
     const node = this.nodes.get(n);
     if (node) {
       node.el.style.height = '';
@@ -155,7 +163,7 @@ export class PreviewPages {
       node.domIndex = null;
       node.ready = true;
     }
-    this.update();
+    this.update(keepBottom);
     if (node && this.pendingLine?.number === n) {
       const {line} = this.pendingLine;
       this.pendingLine = null;

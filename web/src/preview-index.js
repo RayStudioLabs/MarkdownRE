@@ -1,13 +1,22 @@
+import {scanFence} from './markdown-blocks.js';
+
 // A cheap structural pass, independent of the Markdown parser. Positions are
 // UTF-16 offsets in LF-normalized source, just like Monaco's change events.
 const targetLines = 72, maxLines = 144, targetChars = 8192;
 export const maxPageChars = 24576;
 
-function openingFence(line) {
-  const match = /^ {0,3}(`{3,}|~{3,}|[$]{2,})(.*)$/.exec(line);
-  if (!match || (match[1][0] === '`' && match[2].includes('`'))) return null;
-  if (match[1][0] === '$' && match[2].includes('$')) return null;
-  return match[1];
+// The index outlives each 256 Ki-unit disk read. Substrings can otherwise
+// pin the entire original chunk for the lifetime of a single short heading.
+const copyText = value => value.split('').join('');
+
+function htmlBlock(value) {
+  if (!value.includes('<')) return null;
+  const start = /^(?: {0,3}>[ \t]?)*(?: {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]{1,4})? {0,3}<(!--|(?:script|template|style|textarea|pre)(?=[ \t>]|$))/i.exec(value);
+  if (!start) return null;
+  const tag = start[1].toLowerCase();
+  const close = tag === '!--' ? /-->/ : new RegExp('</' + tag + '[ \\t]*>', 'i');
+  if (close.test(value)) return null;
+  return {close, hidden:['!--','script','template'].includes(tag)};
 }
 
 function headingText(text) {
@@ -22,7 +31,7 @@ const normalizeLabel = label => label.trim().replace(/\s+/g, ' ').toLowerCase();
 export function createPageIndex() {
   const pages = [], headings = [], definitions = new Map();
   let offset = 0, line = 1, start = 0, first = 1;
-  let fence, table, prefix = '', previous = '', previousStart = 0;
+  let fence, html, table, prefix = '', previous = '', previousStart = 0;
   function flush(end, last, extra) {
     if (end > start) {
       pages.push({from:start, to:end, line:first, last, ...(prefix ? {prefix} : {}), ...extra});
@@ -42,9 +51,53 @@ export function createPageIndex() {
     const blank = !value.trim();
     const tight = line - first >= maxLines || end - start > maxPageChars;
     const enough = line - first >= targetLines || offset - start >= targetChars;
-    const closes = fence && /^ {0,3}(`+|~+|\$+)[ \t]*$/.exec(value)?.[1]?.startsWith(fence.marker);
-
-    if (fence && tight) splitFence(offset, line - 1);
+    const marker = html || continued ? null : scanFence(value, fence?.marker);
+    if (fence && !continued && marker !== fence.marker && !marker?.closed) {
+      // An outdent or the end of a quote can close its contained block.
+      if (fence.split) splitFence(offset, line - 1);
+      fence = null;
+    }
+    if (!html && !fence && !marker && !continued) {
+      html = htmlBlock(value);
+      if (html) {
+        flush(offset, line - 1);
+        table = null;
+      }
+    }
+    if (html) {
+      // Never feed part of a comment, script or literal HTML body back to
+      // Markdown as a fresh document. A hidden range costs no viewport space.
+      const close = html.close.exec(value);
+      const suffix = close && raw.slice(close.index + close[0].length);
+      const to = suffix?.trim() ? end - suffix.length : end;
+      const boundary = {hidden:html.hidden, literal:!html.hidden};
+      if (tight && start < offset) {
+        flush(offset, line - 1, boundary);
+        html.split = true;
+      }
+      while (to - start > maxPageChars) {
+        let stop = start + maxPageChars;
+        if (/[\uD800-\uDBFF]/.test(raw[stop - offset - 1])) stop--;
+        flush(stop, line, boundary);
+        first = line;
+        html.split = true;
+      }
+      if (close || more) {
+        flush(to, line, html.hidden || html.split || more ? boundary : {});
+        if (close) html = null;
+        else html.split = true;
+      }
+      previous = '';
+      offset = to;
+      if (to < end) {
+        first = line;
+        push(suffix, false, more);
+      } else if (more) first = line;
+      else line++;
+      return;
+    }
+    const closes = marker?.closed;
+    if (fence && (tight || continued || more)) splitFence(offset, line - 1);
     if (continued || more || raw.length > maxPageChars) {
       // An individual line can be megabytes long. Never send it through a
       // grammar, highlighter or giant DOM text node, even inside a fence.
@@ -55,6 +108,7 @@ export function createPageIndex() {
         flush(stop, line, {literal:true});
         if (stop < end) first = line;
       }
+      if (!fence && marker && !closes) fence = {marker, start:offset, body:end, line};
       if (fence) fence.split = true;
       if (closes) fence = null;
       table = null;
@@ -64,10 +118,9 @@ export function createPageIndex() {
         fence = null;
       }
     } else {
-      const marker = openingFence(value);
       const heading = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)/.exec(value);
       const delimiter = previous.includes('|') && value.includes('|') &&
-        /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/.test(value);
+        /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?$/.test(value.trimEnd());
       const setext = previous.trim() && !table && /^ {0,3}(=+|-+)[ \t]*$/.exec(value);
       if (table && (!value.includes('|') || blank || marker || heading)) table = null;
       if (tight || (enough && (marker || heading))) {
@@ -82,17 +135,17 @@ export function createPageIndex() {
       if (marker) {
         fence = {marker, start:offset, body:end, line, split:false};
       } else {
-        if (delimiter && previous.length + value.length < 4096) table = previous + '\n' + raw;
-        if (heading) headings.push({line, level:heading[1].length, title:headingText(heading[2] || '')});
+        if (delimiter && previous.length + value.length < 4096) table = copyText(previous + '\n' + raw);
+        if (heading) headings.push({line, level:heading[1].length, title:copyText(headingText(heading[2] || ''))});
         else if (setext && !/^ {0,3}(?:#|>|[-+*] |\d+[.)] )/.test(previous)) {
-          headings.push({line:line-1, level:setext[1][0] === '=' ? 1 : 2, title:headingText(previous)});
+          headings.push({line:line-1, level:setext[1][0] === '=' ? 1 : 2, title:copyText(headingText(previous))});
         }
         // Only complete, single-line link definitions can be copied across
         // pages. Never inject arbitrary trailing Markdown as a definition.
         const def = /^ {0,3}\[([^\[\]^]{1,999})\]:[ \t]+(?:<[^<>\n]*>|[^\s<>]+)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*$/.exec(value);
         if (def && value.length <= 4096) {
           const key = normalizeLabel(def[1]);
-          if (!definitions.has(key)) definitions.set(key, {offset, text:value});
+          if (!definitions.has(key)) definitions.set(copyText(key), {offset, text:copyText(value)});
         }
         if (enough && blank) flush(end, line);
       }
@@ -104,7 +157,8 @@ export function createPageIndex() {
     else line++;
   }
   function finish() {
-    if (fence?.split) splitFence(offset, line - 1);
+    if (html) flush(offset, line - 1, {hidden:html.hidden, literal:!html.hidden && !!html.split});
+    else if (fence?.split) splitFence(offset, line - 1);
     else flush(offset, line - 1);
     return {pages, headings, definitions, length:offset};
   }
@@ -145,6 +199,7 @@ export function indexMarkdown(text) {
 }
 
 export function pageInput(page, raw, definitions) {
+  if (page.hidden) return {text:'', literal:false, offset:0};
   if (page.literal) {
     const from = (page.bodyFrom ?? page.from) - page.from;
     const to = (page.bodyTo ?? page.to) - page.from;

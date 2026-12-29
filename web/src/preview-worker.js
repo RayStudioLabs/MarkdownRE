@@ -1,9 +1,36 @@
+import {excessiveNesting} from './markdown-blocks.js';
 import {renderMarkdown} from './render.js';
 import {indexMarkdown, pageInput, streamIndex} from './preview-index.js';
 
 let source = '', version = -1, index, stream;
 const cache = new Map();
 let cacheSize = 0;
+
+function literal(text) {
+  const safe = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  return {html:'<pre class="preview-literal" data-source-line="1"><code>' + safe + '</code></pre>',
+    spans:[{start:0, length:text.length, visible:0}]};
+}
+
+// A malformed or very deeply nested fragment should never abort indexing
+// the remaining file. Use escaped source when the parser cannot finish.
+async function render(text) {
+  if (!excessiveNesting(text)) {
+    try {
+      let spans;
+      const html = await renderMarkdown(text, value => { spans = value; });
+      return {html, spans};
+    } catch { /* parser limit */ }
+  }
+  return literal(text);
+}
+
+function sendIndex(id) {
+  index.pages = index.pages.filter(page => !page.hidden);
+  if (index.pages.length) self.postMessage({type:'index', id, pages:index.pages, headings:index.headings});
+  else self.postMessage({type:'preview', id, html:'', spans:[]});
+  index.headings = [];
+}
 
 // Keep only a few recently parsed fragments. Exact input, including synthetic
 // table headers and link definitions, is the key. Edits elsewhere can reuse it.
@@ -15,14 +42,7 @@ async function renderPage(page, raw) {
     cache.delete(key);
     cache.set(key, result);
   } else {
-    let html, spans;
-    if (input.literal) {
-      const safe = input.text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-      html = '<pre class="preview-literal" data-source-line="1"><code>' + safe + '</code></pre>';
-      spans = [{start:0, length:input.text.length, visible:0}];
-    } else {
-      html = await renderMarkdown(input.text, value => { spans = value; });
-    }
+    const {html, spans} = input.literal ? literal(input.text) : await render(input.text);
     const size = key.length + html.length + spans.length * 24;
     result = {html, spans, size};
     cache.set(key, result);
@@ -50,12 +70,11 @@ self.onmessage = async ({data}) => {
       if (data.last) {
         index = stream.append(data.text, true);
         stream = null;
-        self.postMessage({type:'index', id, pages:index.pages, headings:index.headings});
-        index.headings = [];
+        sendIndex(id);
       } else {
         stream.append(data.text);
-        const page = index.pages[0];
-        if (data.first && page) {
+        const page = index.pages.find(p => !p.hidden);
+        if (data.first && !data.skipFirst && page) {
           // Show the first screen while the lightweight line index continues.
           const first = await renderPage(page, data.text.slice(page.from, page.to));
           self.postMessage({type:'first', id, ...first});
@@ -65,8 +84,18 @@ self.onmessage = async ({data}) => {
       version = id;
       stream = null;
       if (data.changes) {
-        for (const {rangeOffset, rangeLength, text} of data.changes) {
-          source = source.slice(0, rangeOffset) + text + source.slice(rangeOffset + rangeLength);
+        for (const batch of data.changes) {
+          // Each event uses offsets in the previous event's text. Its edits
+          // are ordered right to left. Copy unchanged regions only once.
+          let cursor = 0;
+          const pieces = [];
+          for (let i = batch.length - 1; i >= 0; i--) {
+            const {rangeOffset, rangeLength, text} = batch[i];
+            pieces.push(source.slice(cursor, rangeOffset), text);
+            cursor = rangeOffset + rangeLength;
+          }
+          pieces.push(source.slice(cursor));
+          source = pieces.join('');
         }
         if (source.length !== data.length) {
           self.postMessage({type:'resync', id});
@@ -77,14 +106,12 @@ self.onmessage = async ({data}) => {
       }
       if (data.large) {
         index = indexMarkdown(source);
-        self.postMessage({type:'index', id, pages:index.pages, headings:index.headings});
+        sendIndex(id);
       } else {
         index = null;
         cache.clear();
         cacheSize = 0;
-        let spans;
-        const html = await renderMarkdown(source, result => { spans = result; });
-        self.postMessage({type:'preview', id, html, spans});
+        self.postMessage({type:'preview', id, ...await render(source)});
       }
     } else if (type === 'page') {
       const page = data.page ?? index.pages[number];

@@ -9,7 +9,9 @@ export function documentSource({id, length}, bridge, failed) {
   function request(key, type, data) {
     if (closed) return Promise.reject(new Error(failed()));
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      // A successful open hands ownership to the editor and releases the
+      // snapshot in the host. Accept a late reply until close/reload.
+      const timer = key === 'full' ? null : setTimeout(() => {
         pending.delete(key);
         reject(new Error(failed()));
       }, 30000);

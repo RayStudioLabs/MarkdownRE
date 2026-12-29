@@ -89,7 +89,9 @@ doc.window.performClose(nil)
 
 let reopened = try DocumentWindow(server: server, url: file)
 waitFor("document reopen") { reopened.ready && reopened.loadingView.isHidden }
-guard reopened.text == edited else { fail("Incomplete content on reopen") }
+guard reopened.source != nil && evaluate(reopened, "return document.querySelector('#preview').dataset.source === 'disk'") else {
+    fail("Reopened file should start from a disk snapshot")
+}
 checkHeading(reopened, "First")
 guard evaluate(reopened, """
     document.querySelector('#outline-toggle').click();
@@ -107,5 +109,24 @@ checkHeading(reopened, "Last")
 guard evaluate(reopened, "return document.querySelector('#preview').textContent.includes('Final ✅')") else {
     fail("Last edit missing from preview")
 }
+guard evaluate(reopened, """
+    document.querySelector('#open-find').click();
+    const field = document.querySelector('#find-query');
+    field.value = 'Middle';
+    field.dispatchEvent(new Event('input'));
+    return true;
+    """) else { fail("Cannot search") }
+checkHeading(reopened, "Middle")
+guard reopened.source != nil, reopened.save(), reopened.source != nil,
+      try Data(contentsOf:file) == bom + Data(edited.utf8) else {
+    fail("Preview search or save materialized or modified the file")
+}
+guard evaluate(reopened, "document.querySelector('#find-close').click(); return true") else { fail("Cannot finish search") }
+reopened.send(["type":"layout", "layout":"editor"])
+waitFor("editing the disk snapshot") {
+    reopened.source == nil && evaluate(reopened, "return !!document.querySelector('.monaco-editor textarea') && !document.querySelector('#preview').dataset.source")
+}
+guard reopened.text == edited else { fail("Incomplete content on reopen") }
+try pasteAndSave(reopened, "📝 ", expected: "📝 " + edited)
 reopened.window.performClose(nil)
-print("PASS WKWebView 100,000 lines, undo/redo, byte-exact saves, reopen, bounded preview and navigation")
+print("PASS WKWebView 100,000 lines, undo/redo, byte-exact saves, disk reopen, bounded navigation, find and edit")

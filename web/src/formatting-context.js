@@ -1,31 +1,9 @@
 import {activeFormats, formatMarkdown} from './formatting.js';
+import {excessiveNesting, scanFence} from './markdown-blocks.js';
 
 const maxLines = 128, maxChars = 8192;
 const neighbors = 6;
 
-// Keep only a shared fence descriptor per line. Moving a cursor into the middle
-// of a long code sample must never interpret its body as editable Markdown.
-function scanLine(line, open) {
-  if (!open && !/`{3}|~{3}|\$\$/.test(line)) return null;
-  if (open && !open.quote && !open.indent && !line.includes(open.char)) return open;
-  let quote = 0, prefix;
-  while ((prefix = /^ {0,3}>[ \t]?/.exec(line))) {
-    quote++;
-    line = line.slice(prefix[0].length);
-  }
-  if (open && (quote < open.quote || (open.indent && line.trim() && !line.startsWith(' '.repeat(open.indent))))) open = null;
-  if (open) {
-    if (quote > open.quote) return open;
-    const close = /^ {0,3}(`{3,}|~{3,}|[$]{2,})[\t ]*$/.exec(line.slice(open.indent));
-    return close && close[1][0] === open.char && close[1].length >= open.width ? {closed:open} : open;
-  }
-  const indent = /^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]{1,4}/.exec(line)?.[0].length || 0;
-  const fence = /^ {0,3}(`{3,}|~{3,}|[$]{2,})/.exec(line.slice(indent));
-  if (!fence) return null;
-  const char = fence[1][0];
-  if (char !== '~' && line.includes(char, indent + fence[0].length)) return null;
-  return {char, width:fence[1].length, quote, indent, kind:char === '$' ? 'mathblock' : 'codeblock'};
-}
 function continuing(row) { return row?.closed ? null : row; }
 function blockOf(row) { return row?.closed || row; }
 
@@ -33,7 +11,7 @@ function scanText(text) {
   const rows = [];
   for (let from = 0; ; ) {
     const end = text.indexOf('\n', from);
-    rows.push(scanLine(text.slice(from, end < 0 ? text.length : end), continuing(rows.at(-1))));
+    rows.push(scanFence(text.slice(from, end < 0 ? text.length : end), continuing(rows.at(-1))));
     if (end < 0) return rows;
     from = end + 1;
   }
@@ -72,7 +50,7 @@ function updateRows(rows, model, changes) {
       newline = inserted.indexOf('\n', from);
       line = inserted.slice(from, newline);
     } else line = modelLine(model, i + 1);
-    rows[i] = scanLine(line, continuing(rows[i - 1]));
+    rows[i] = scanFence(line, continuing(rows[i - 1]));
   }
   // Keep the suffix intact unless a changed delimiter affects its state.
   let incoming = continuing(rows[end - 1]);
@@ -85,7 +63,7 @@ function updateRows(rows, model, changes) {
   }
   for (let i = end; i < count; i++) {
     const old = continuing(rows[i]);
-    rows[i] = scanLine(modelLine(model, i + 1), incoming);
+    rows[i] = scanFence(modelLine(model, i + 1), incoming);
     incoming = continuing(rows[i]);
     if (incoming === old) break;
   }
@@ -141,7 +119,7 @@ export function createFormatter(model, text) {
       const [from, to] = range;
       const base = model.getOffsetAt({lineNumber:from, column:1});
       const text = model.getValueInRange({startLineNumber:from, startColumn:1, endLineNumber:to, endColumn:model.getLineLength(to) + 1});
-      cache = {first, last, base, text};
+      cache = excessiveNesting(text) ? {first, last} : {first, last, base, text};
     }
     const {base, text} = cache;
     if (base === undefined) return;
@@ -154,7 +132,10 @@ export function createFormatter(model, text) {
     available(selection) { return !!excerpt(selection); },
     active(selection) {
       const context = excerpt(selection);
-      if (context) return activeFormats(context.text, context.start, context.end);
+      if (context) {
+        try { return activeFormats(context.text, context.start, context.end); }
+        catch { cache = {first:cache.first, last:cache.last}; }
+      }
       const block = blockOf(rows[selection.startLineNumber - 1]);
       return new Set(block && block === blockOf(rows[selection.endLineNumber - 1]) ? [block.kind] : []);
     },
@@ -162,7 +143,9 @@ export function createFormatter(model, text) {
       const context = excerpt(selection);
       if (!context) return null;
       const {base, text, start, end} = context;
-      const edit = formatMarkdown(text, start, end, kind, labels);
+      let edit;
+      try { edit = formatMarkdown(text, start, end, kind, labels); }
+      catch { cache = {first:cache.first, last:cache.last}; return null; }
       if (!edit) return null;
       return {from:base + edit.from, to:base + edit.to, text:edit.text, start:base + edit.start, end:base + edit.end};
     },

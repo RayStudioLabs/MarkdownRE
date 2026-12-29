@@ -174,3 +174,13 @@ test('unclosed fences never discard content and changing a language leaves the r
   assert.equal(long.available(range(7685, 1)), false);
   assert.deepEqual(long.active(range(7685, 1)), new Set(['codeblock']));
 });
+
+test('pathological nesting skips toolbar parsing without disabling the rest of the document', () => {
+  for (const prefix of ['>'.repeat(6000), '- '.repeat(1200), ' > - '.repeat(100)]) {
+    const f = fixture(prefix + ' text\n' + 'more\n'.repeat(500) + '# Real');
+    assert.equal(f.available(range(1, 2)), false);
+    assert.equal(f.active(range(1, 2)).size, 0);
+    assert.equal(f.edit(range(1, 2), 'bold'), null);
+    assert.ok(f.active(range(502, 4)).has('h1'));
+  }
+});
