@@ -38,21 +38,151 @@ let nativeThemes: [String: (dark: Bool, rgb: (CGFloat, CGFloat, CGFloat))] = [
     "tango-light": (false, (255, 255, 255)),
 ]
 
-// Render a separate, toolbar-free WebView, then paginate its vector PDF into A4 pages.
-final class PDFExporter: NSObject, WKNavigationDelegate {
-    private let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 499, height: 746))
-    private let destination: URL
-    private let completion: (Result<Void, Error>) -> Void
-    private let pageWidth: CGFloat = 595.28, pageHeight: CGFloat = 841.89, margin: CGFloat = 48
+// Core Graphics calls the consumer as PDF objects become available. Keep a
+// write failure even if closePDF() later succeeds: it has no error result.
+private final class PDFOutput {
+    private let destination: URL, staging: URL, temporary: URL, file: FileHandle
+    private let original: DocumentRevision?
+    private(set) var failure: Error?
 
-    init(html: String, base: URL, destination: URL, completion: @escaping (Result<Void, Error>) -> Void) {
-        self.destination = destination; self.completion = completion
-        super.init()
-        web.navigationDelegate = self
-        web.loadHTMLString(html, baseURL: base)
+    init(_ destination: URL) throws {
+        self.destination = destination
+        let fm = FileManager.default
+        original = DocumentRevision(destination)
+        if original != nil {
+            let attributes = try fm.attributesOfItem(atPath: destination.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else { throw CocoaError(.fileWriteUnknown) }
+        }
+        staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destination, create: true)
+        temporary = staging.appendingPathComponent("document.pdf")
+        do {
+            guard fm.createFile(atPath: temporary.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            file = try FileHandle(forWritingTo: temporary)
+        } catch {
+            try? fm.removeItem(at: staging)
+            throw error
+        }
     }
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { completion(.failure(error)) }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { completion(.failure(error)) }
+    deinit {
+        try? file.close()
+        try? FileManager.default.removeItem(at: staging)
+    }
+    func context(media: CGRect) throws -> CGContext {
+        var callbacks = CGDataConsumerCallbacks(putBytes: { info, bytes, count in
+            let output = Unmanaged<PDFOutput>.fromOpaque(info!).takeUnretainedValue()
+            guard output.failure == nil else { return 0 }
+            do {
+                try output.file.write(contentsOf: UnsafeRawBufferPointer(start: bytes, count: count))
+                return count
+            } catch {
+                output.failure = error
+                return 0
+            }
+        }, releaseConsumer: { info in Unmanaged<PDFOutput>.fromOpaque(info!).release() })
+        let retained = Unmanaged.passRetained(self)
+        guard let consumer = CGDataConsumer(info: retained.toOpaque(), cbks: &callbacks) else {
+            retained.release()
+            throw CocoaError(.fileWriteUnknown)
+        }
+        var box = media
+        guard let context = CGContext(consumer: consumer, mediaBox: &box, nil) else { throw CocoaError(.fileWriteUnknown) }
+        return context
+    }
+    func commit() throws {
+        if let failure = failure { throw failure }
+        try file.synchronize()
+        try file.close()
+        let fm = FileManager.default
+        guard original == DocumentRevision(destination) else { throw CocoaError(.fileWriteFileExists) }
+        if original == nil {
+            try fm.moveItem(at: temporary, to: destination)
+        } else {
+            _ = try fm.replaceItemAt(destination, withItemAt: temporary)
+        }
+    }
+}
+
+// Print one bounded Markdown batch at a time. The separate WebView is released
+// after drawing the batch, so its history cannot pin earlier HTML or images.
+final class PDFExporter: NSObject, WKNavigationDelegate {
+    private let editor: WKWebView, base: URL, destination: URL
+    private var web: WKWebView?
+    private var output: PDFOutput?
+    private var context: CGContext?
+    private var completion: ((Result<Void, Error>) -> Void)?
+    private let pageWidth: CGFloat = 595.28, pageHeight: CGFloat = 841.89, margin: CGFloat = 48
+    private var width: CGFloat { floor(pageWidth - margin * 2) }
+    private struct Sheet {
+        let header: CGRect?, body: CGRect
+    }
+    private var sheets: [Sheet] = []
+
+    init(editor: WKWebView, base: URL, destination: URL, completion: @escaping (Result<Void, Error>) -> Void) {
+        self.editor = editor
+        self.base = base
+        self.destination = destination
+        self.completion = completion
+    }
+    func begin() {
+        do {
+            let output = try PDFOutput(destination)
+            context = try output.context(media: CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight))
+            self.output = output
+        } catch { finish(.failure(error)); return }
+        editor.callAsyncJavaScript("return await window.beginPDFExport()", arguments: [:], in: nil, in: .page) { [weak self] result in
+            guard let self = self, self.completion != nil else { return }
+            do {
+                guard try result.get() as? Bool == true else { self.fail(tr("pdfContentFailed")); return }
+                self.nextBatch()
+            } catch { self.finish(.failure(error)) }
+        }
+    }
+    private func releaseBatch() {
+        web?.navigationDelegate = nil
+        web?.stopLoading()
+        web = nil
+        sheets = []
+    }
+    private func nextBatch() {
+        releaseBatch()
+        editor.callAsyncJavaScript("return await window.nextPDFExport()", arguments: [:], in: nil, in: .page) { [weak self] result in
+            guard let self = self, self.completion != nil else { return }
+            do {
+                guard let batch = try result.get() as? [String: Any], let done = batch["done"] as? Bool else {
+                    self.fail(tr("pdfContentFailed")); return
+                }
+                if done {
+                    guard let output = self.output else { throw CocoaError(.fileWriteUnknown) }
+                    self.context?.closePDF()
+                    self.context = nil
+                    try output.commit()
+                    self.finish(.success(()))
+                    return
+                }
+                guard let html = batch["html"] as? String else { self.fail(tr("pdfContentFailed")); return }
+                let view = WKWebView(frame: NSRect(x: 0, y: 0, width: self.width, height: 746))
+                self.web = view
+                view.navigationDelegate = self
+                guard view.loadHTMLString(html, baseURL: self.base) != nil else { self.fail(tr("pdfContentFailed")); return }
+            } catch { self.finish(.failure(error)) }
+        }
+    }
+    func cancel() { finish(.failure(CocoaError(.userCancelled))) }
+    private func finish(_ result: Result<Void, Error>) {
+        guard let completion = completion else { return }
+        self.completion = nil
+        releaseBatch()
+        context?.closePDF()
+        context = nil
+        output = nil
+        editor.evaluateJavaScript("window.finishPDFExport?.()")
+        completion(result)
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(.failure(error)) }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finish(.failure(error)) }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { fail(tr("pdfContentFailed")) }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let script = """
         await Promise.all(Array.from(document.images, image => image.complete ? Promise.resolve() :
@@ -117,35 +247,29 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
           }
           return [[top, bottom, keep]];
         });
-        return { height: Math.max(1, document.documentElement.scrollHeight), spans, tables, headings };
+        // scrollHeight includes the empty viewport and trailing margins. Even
+        // a fractional excess over the printable height creates a blank sheet.
+        const bottom = document.querySelector('#preview').getBoundingClientRect().bottom;
+        return { height: Math.max(1, bottom), spans, tables, headings };
         """
-        web.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
-            guard let self = self else { return }
+        webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
+            guard let self = self, let web = self.web else { return }
             switch result {
-            case .failure(let error): self.completion(.failure(error))
+            case .failure(let error): self.finish(.failure(error))
             case .success(let value):
-                guard let metrics = value as? [String: Any], let height = metrics["height"] as? Double, height > 0,
+                guard let metrics = value as? [String: Any], let height = metrics["height"] as? Double, height.isFinite, height > 0,
                       let spans = metrics["spans"] as? [[Double]], let tables = metrics["tables"] as? [[Double]],
                       let headings = metrics["headings"] as? [[Double]] else { self.fail(tr("previewMeasureFailed")); return }
-                let config = WKPDFConfiguration()
-                config.rect = CGRect(x: 0, y: 0, width: self.pageWidth - self.margin * 2, height: height)
-                self.web.createPDF(configuration: config) { result in
-                    do {
-                        let data = try result.get()
-                        try self.writePages(data: data, height: CGFloat(height), spans: spans, tables: tables, headings: headings)
-                        self.completion(.success(()))
-                    } catch { self.completion(.failure(error)) }
-                }
+                self.layout(height: CGFloat(height), spans: spans, tables: tables, headings: headings)
+                web.setFrameSize(NSSize(width: self.width, height: max(746, ceil(height))))
+                self.capture(0)
             }
         }
     }
-    private func fail(_ message: String) { completion(.failure(NSError(domain: "MarkdownRE.PDF", code: 1, userInfo: [NSLocalizedDescriptionKey: message]))) }
-    private func writePages(data: Data, height: CGFloat, spans: [[Double]], tables: [[Double]], headings: [[Double]]) throws {
-        guard let provider = CGDataProvider(data: data as CFData), let source = CGPDFDocument(provider), let page = source.page(at: 1) else { throw NSError(domain: "MarkdownRE.PDF", code: 2, userInfo: [NSLocalizedDescriptionKey: tr("pdfReadFailed")]) }
-        let output = NSMutableData()
-        guard let consumer = CGDataConsumer(data: output as CFMutableData) else { throw NSError(domain: "MarkdownRE.PDF", code: 3) }
-        var media = CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight)
-        guard let context = CGContext(consumer: consumer, mediaBox: &media, nil) else { throw NSError(domain: "MarkdownRE.PDF", code: 4) }
+    private func fail(_ message: String) {
+        finish(.failure(NSError(domain: "MarkdownRE.PDF", code: 1, userInfo: [NSLocalizedDescriptionKey: message])))
+    }
+    private func layout(height: CGFloat, spans: [[Double]], tables: [[Double]], headings: [[Double]]) {
         let available = pageHeight - margin * 2
         var start: CGFloat = 0
         while start < height {
@@ -188,22 +312,55 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
                     if top > start + 2 && top < end && required > end { end = top - 1 }
                 }
             }
-            context.beginPDFPage(nil)
-            if let table = continued, repeatedHeight > 0 {
-                context.saveGState()
-                context.clip(to: CGRect(x: margin, y: margin + available - repeatedHeight, width: pageWidth - margin * 2, height: repeatedHeight))
-                context.translateBy(x: margin, y: margin + available - height + CGFloat(table[0]))
-                context.drawPDFPage(page); context.restoreGState()
-            }
-            context.saveGState()
-            let fragmentHeight = end - start
-            context.clip(to: CGRect(x: margin, y: margin + available - repeatedHeight - fragmentHeight, width: pageWidth - margin * 2, height: fragmentHeight))
-            context.translateBy(x: margin, y: margin + available - repeatedHeight - height + start)
-            context.drawPDFPage(page); context.restoreGState(); context.endPDFPage()
+            let header = repeatedHeight > 0 ? continued.map {
+                CGRect(x: 0, y: CGFloat($0[0]), width: width, height: repeatedHeight)
+            } : nil
+            sheets.append(Sheet(header: header, body: CGRect(x: 0, y: start, width: width, height: end - start)))
             start = end
         }
-        context.closePDF()
-        try (output as Data).write(to: destination, options: .atomic)
+    }
+
+    // Capture only the current page, plus a small repeated table header when
+    // necessary. Drawing the entire tall document under a clip on every page
+    // would duplicate off-page text, fonts and images in the output.
+    private func capture(_ number: Int, headerData: Data? = nil) {
+        guard let web = web else { return }
+        guard number < sheets.count else { nextBatch(); return }
+        let sheet = sheets[number]
+        let needHeader = sheet.header != nil && headerData == nil
+        let config = WKPDFConfiguration()
+        config.rect = (needHeader ? sheet.header! : sheet.body).integral
+        web.createPDF(configuration: config) { [weak self] result in
+            guard let self = self, let context = self.context else { return }
+            do {
+                let data = try result.get()
+                if needHeader { self.capture(number, headerData: data); return }
+                try autoreleasepool {
+                    context.beginPDFPage(nil)
+                    defer { context.endPDFPage() }
+                    if let header = sheet.header, let headerData = headerData {
+                        try self.draw(headerData, in: context, rect: header, offset: 0)
+                    }
+                    try self.draw(data, in: context, rect: sheet.body, offset: sheet.header?.height ?? 0)
+                }
+                if let error = self.output?.failure { throw error }
+                self.capture(number + 1)
+            } catch { self.finish(.failure(error)) }
+        }
+    }
+    private func draw(_ data: Data, in context: CGContext, rect: CGRect, offset: CGFloat) throws {
+        guard let provider = CGDataProvider(data: data as CFData), let source = CGPDFDocument(provider),
+              let page = source.page(at: 1) else {
+            throw NSError(domain: "MarkdownRE.PDF", code: 2, userInfo: [NSLocalizedDescriptionKey: tr("pdfReadFailed")])
+        }
+        // WebKit captures integral bounds. Clip away sub-pixel overlap using
+        // the original CSS coordinates, with the PDF origin at bottom left.
+        let bottom = pageHeight - margin - offset - rect.height
+        context.saveGState()
+        context.clip(to: CGRect(x: margin, y: bottom, width: width, height: rect.height))
+        context.translateBy(x: margin, y: bottom - (rect.integral.maxY - rect.maxY))
+        context.drawPDFPage(page)
+        context.restoreGState()
     }
 }
 
@@ -893,24 +1050,22 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         if target.absoluteString.hasPrefix(server.origin) { decisionHandler(.allow) } else { decisionHandler(.cancel) }
     }
     func exportPDF(to file: URL, completion: ((Bool) -> Void)? = nil) {
-        guard ready else { showError(tr("previewNotReady")); completion?(false); return }
-        web.callAsyncJavaScript("return await window.preparePDFExport();", arguments: [:], in: nil, in: .page) { [weak self] result in
-            guard let self = self else { completion?(false); return }
+        guard ready, let base = URL(string: server.origin) else { showError(tr("previewNotReady")); completion?(false); return }
+        guard pdfExporter == nil else { completion?(false); return }
+        if let url = url, let original = DocumentRevision(url), original == DocumentRevision(file) {
+            showError(tr("pdfExportFailed")); completion?(false); return
+        }
+        let exporter = PDFExporter(editor: web, base: base, destination: file) { [weak self] result in
+            self?.pdfExporter = nil
             switch result {
+            case .success: completion?(true)
             case .failure(let error):
-                self.showError("\(tr("preparePdfFailed")): \(error.localizedDescription)")
+                if self?.ready == true { self?.showError("\(tr("pdfExportFailed")): \(error.localizedDescription)") }
                 completion?(false)
-            case .success(let value):
-                guard let html = value as? String, let base = URL(string: self.server.origin) else { self.showError(tr("pdfContentFailed")); completion?(false); return }
-                self.pdfExporter = PDFExporter(html: html, base: base, destination: file) { [weak self] result in
-                    self?.pdfExporter = nil
-                    switch result {
-                    case .success: completion?(true)
-                    case .failure(let error): self?.showError("\(tr("pdfExportFailed")): \(error.localizedDescription)"); completion?(false)
-                    }
-                }
             }
         }
+        pdfExporter = exporter
+        exporter.begin()
     }
     func choosePDFExport() {
         let panel = NSSavePanel()

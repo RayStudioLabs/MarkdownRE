@@ -272,6 +272,44 @@ let rows = rowPattern.matches(in: allTableText as String, range: NSRange(locatio
 // and overall row count without requiring perfect character recognition.
 precondition(rows.count >= 87 && [1, 20, 21, 40, 41, 60, 61, 80, 81, 90].allSatisfy(rows.contains), "Table boundary rows are missing; recognized \(rows)")
 print("PDF tables: short table kept intact; long-table headers repeated on \(tablePages.count) pages")
+
+// A disk-backed file with 90k hidden lines has three non-empty print batches.
+// A full snapshot, rendering the comment, or printing empty batches would all
+// make this a very different document.
+func checkDiskPDF() throws {
+    let directory = fixtureURL.deletingLastPathComponent()
+    let markdown = directory.appendingPathComponent("print-batches.md")
+    let destination = directory.appendingPathComponent("print-batches.pdf")
+    let rows = (1...500).map { String(format: "BatchItem%04d", $0) }
+    let hidden = "<!--\n" + String(repeating: "HiddenRecord\n", count: 90_000) + "-->\n\n"
+    try (hidden + rows.joined(separator: "\n\n")).write(to: markdown, atomically: true, encoding: .utf8)
+    let document = try DocumentWindow(server: testDelegate.server, url: markdown)
+    let deadline = Date(timeIntervalSinceNow: 45)
+    while !document.loadingView.isHidden && Date() < deadline {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    }
+    precondition(document.ready && document.source != nil)
+    var completed: Bool?
+    document.exportPDF(to: destination) { completed = $0 }
+    while completed == nil && Date() < deadline {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    }
+    guard completed == true, let pdf = PDFDocument(url: destination) else { fatalError("Disk PDF export failed") }
+    let pages = (0..<pdf.pageCount).map { pdf.page(at: $0)?.string ?? "" }
+    precondition((10...40).contains(pages.count) && pages.allSatisfy { $0.contains("BatchItem") })
+    let printed = pages.flatMap { $0.split(whereSeparator: \.isWhitespace).map(String.init) }
+    precondition(printed == rows, "Disk PDF output was duplicated, dropped or reordered at a batch boundary")
+
+    let revision = DocumentRevision(destination)
+    var cancelled: Bool?
+    document.exportPDF(to: destination) { cancelled = $0 }
+    document.window.performClose(nil)
+    while cancelled == nil && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+    precondition(cancelled == false && revision == DocumentRevision(destination), "Closing an export replaced the previous PDF")
+    print("PDF batches: 90k hidden lines skipped, 500 numbered paragraphs in order over \(pages.count) nonempty pages")
+}
+try checkDiskPDF()
+
 let snapshotStart = Date()
 var snapshotFinished = false
 var snapshotError: Error?
