@@ -121,7 +121,7 @@ async function documentChanged(doc, message) {
   if (accepted === false) send(doc, {type:'requestResync'});
   if (doc.lastDirty !== doc.dirty) updateTitle(doc);
 }
-const fileErrors={'无法识别文件编码，文件未打开。支持 UTF-8 和带 BOM 的 UTF-16。':'encodingError','文件包含混合换行符，暂无法安全编辑。':'mixedNewlines','文件在保存前再次发生变化，请重试。':'changedAgain','文件已被其他程序修改，未覆盖外部内容。':'changedBeforeSave','非法资源路径':'invalidResource','资源超出文档目录':'resourceOutside'};
+const fileErrors={'Cannot export PDF over the source document':'pdfExportFailed','无法识别文件编码，文件未打开。支持 UTF-8 和带 BOM 的 UTF-16。':'encodingError','文件包含混合换行符，暂无法安全编辑。':'mixedNewlines','文件在保存前再次发生变化，请重试。':'changedAgain','文件已被其他程序修改，未覆盖外部内容。':'changedBeforeSave','非法资源路径':'invalidResource','资源超出文档目录':'resourceOutside'};
 function localizedError(error){const message=error.message||String(error);return fileErrors[message]?t(fileErrors[message]):message;}
 function errorBox(doc,error){return dialog.showMessageBox(doc.win,{type:'error',message:localizedError(error)});}
 function storePreferences(){const data=JSON.stringify(preferences);preferencesQueue=preferencesQueue.then(()=>fs.writeFile(path.join(app.getPath('userData'),'preferences.json'),data)).catch(()=>{});}
@@ -164,7 +164,7 @@ async function exportPDF(doc,file){
   if(doc.exportingPDF)return false;
   doc.exportingPDF=true;
   try {
-    await require('./pdf-export.cjs').savePDF(doc.view.webContents,file);
+    await require('./pdf-export.cjs').savePDF(doc.view.webContents,file,doc.file);
     return true;
   } catch(error){if(!doc.win.isDestroyed())await errorBox(doc,error);return false;}
   finally{doc.exportingPDF=false;}

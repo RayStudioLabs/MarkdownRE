@@ -157,7 +157,20 @@ async function* printPDF(contents) {
   }
 }
 
-async function savePDF(contents, file) {
+async function sameDocument(input, output) {
+  if (path.resolve(input) === path.resolve(output)) return true;
+  try {
+    const a = await fs.stat(input,{bigint:true});
+    const b = await fs.stat(output,{bigint:true});
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function savePDF(contents, file, input) {
+  if (input && await sameDocument(input,file)) throw new Error('Cannot export PDF over the source document');
   const previous = await fileHash(file);
   try {
     await contents.executeJavaScript('window.beginPDFExport(true)');

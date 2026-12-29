@@ -171,3 +171,19 @@ test('an interrupted output stops printing and closes the index generator', asyn
   assert.equal(await fs.readFile(file, 'utf8'), 'original');
   assert.deepEqual(await fs.readdir(dir), ['export.pdf']);
 });
+
+test('PDF export cannot overwrite the Markdown file through the same path or a file alias', async t => {
+  const {file,dir} = await fixture(t);
+  const contents = browser(1, () => assert.fail('attempted to print over the source'));
+  const source = path.join(dir,'source.md');
+  await fs.link(file,source);
+  await assert.rejects(savePDF(contents,file,file), /source document/);
+  await assert.rejects(savePDF(contents,file,source), /source document/);
+  if (process.platform !== 'win32') {
+    const alias = path.join(dir,'alias.md');
+    await fs.symlink(file,alias);
+    await assert.rejects(savePDF(contents,file,alias), /source document/);
+  }
+  assert.equal(await fs.readFile(file,'utf8'),'original');
+  assert.deepEqual(contents.calls,[]);
+});
