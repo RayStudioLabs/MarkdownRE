@@ -2,23 +2,39 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const digest = data => crypto.createHash('sha256').update(data).digest('hex');
-function decodeDocument(data) {
-  let encoding = 'utf8', bom = false, bytes = data;
-  if (data.subarray(0, 3).equals(Buffer.from([239,187,191]))) { bom = true; bytes = data.subarray(3); }
-  else if (data.subarray(0,2).equals(Buffer.from([255,254]))) { encoding='utf16le'; bom=true; bytes=data.subarray(2); }
-  else if (data.subarray(0,2).equals(Buffer.from([254,255]))) { encoding='utf16be'; bom=true; bytes=data.subarray(2); }
-  let raw;
-  try { raw = new TextDecoder(encoding === 'utf8' ? 'utf-8' : encoding === 'utf16le' ? 'utf-16le' : 'utf-16be', {fatal:true, ignoreBOM:true}).decode(bytes); }
-  catch { throw new Error('无法识别文件编码，文件未打开。支持 UTF-8 和带 BOM 的 UTF-16。'); }
-  // Avoid allocating a match for every line. Most files are already LF.
-  let newline = '\n';
-  if (raw.includes('\r')) {
-    newline = raw.includes('\n') ? '\r\n' : '\r';
-    if (newline === '\r\n' && /\r(?!\n)|(?<!\r)\n/.test(raw))
+// The first buffer includes the complete BOM (or the entire file if shorter).
+// Normal opens and the paged reader share exactly the same validation rules.
+function documentDecoder(header) {
+  let encoding = 'utf8', skip = 0;
+  if (header[0] === 0xef && header[1] === 0xbb && header[2] === 0xbf) skip = 3;
+  else if (header[0] === 0xff && header[1] === 0xfe) { encoding = 'utf16le'; skip = 2; }
+  else if (header[0] === 0xfe && header[1] === 0xff) { encoding = 'utf16be'; skip = 2; }
+  const bom = skip > 0;
+  const decoder = new TextDecoder(encoding === 'utf8' ? 'utf-8' : encoding === 'utf16le' ? 'utf-16le' : 'utf-16be',
+    {fatal:true, ignoreBOM:true});
+  let pendingCR = false, newline;
+  function decode(bytes, stream = false) {
+    let text;
+    try { text = decoder.decode(bytes.subarray(skip), {stream}); }
+    catch { throw new Error('无法识别文件编码，文件未打开。支持 UTF-8 和带 BOM 的 UTF-16。'); }
+    skip = 0;
+    if (pendingCR) text = '\r' + text;
+    pendingCR = stream && text.endsWith('\r');
+    if (pendingCR) text = text.slice(0, -1);
+    const cr = text.includes('\r'), lf = text.includes('\n');
+    if (!cr && !lf) return text;
+    const eol = cr ? (lf ? '\r\n' : '\r') : '\n';
+    if ((newline && newline !== eol) || (cr && lf && /\r(?!\n)|(?<!\r)\n/.test(text)))
       throw new Error('文件包含混合换行符，暂无法安全编辑。');
-    raw = raw.replaceAll(newline, '\n');
+    newline = eol;
+    return cr ? text.replaceAll(eol, '\n') : text;
   }
-  return {text:raw, encoding, bom, newline, hash:digest(data)};
+  return {decode, format:() => ({encoding, bom, newline:newline || '\n'})};
+}
+function decodeDocument(data) {
+  const decoder = documentDecoder(data);
+  const text = decoder.decode(data);
+  return {text, ...decoder.format(), hash:digest(data)};
 }
 function encodeDocument(text, format) {
   if (text.includes('\r')) text = text.replace(/\r\n?/g, '\n');
@@ -78,13 +94,23 @@ async function atomicSave(file, data, expectedHash) {
   if (await fileHash(file)!==expectedHash) throw new Error('文件在保存前再次发生变化，请重试。');
   const temp=path.join(path.dirname(file),`.${path.basename(file)}.${crypto.randomUUID()}.tmp`);
   let handle;
+  const hash = crypto.createHash('sha256');
+  // Accept a byte buffer or a stream of encoded snapshot pages. Compute the
+  // new version while writing rather than opening or assembling it again.
+  async function* bytes() {
+    const chunks = data[Symbol.asyncIterator] ? data : [data];
+    for await (const chunk of chunks) {
+      hash.update(chunk);
+      yield chunk;
+    }
+  }
   try {
     const mode=await fs.stat(file).then(s=>s.mode).catch(()=>0o600);
-    handle=await fs.open(temp,'wx',mode);await handle.writeFile(data);await handle.sync();await handle.close();handle=null;
+    handle=await fs.open(temp,'wx',mode);await handle.writeFile(bytes());await handle.sync();await handle.close();handle=null;
     if(await fileHash(file)!==expectedHash)throw new Error('文件已被其他程序修改，未覆盖外部内容。');
     await fs.rename(temp,file);
   } finally {if(handle)await handle.close();await fs.rm(temp,{force:true}).catch(()=>{});}
-  return digest(data);
+  return hash.digest('hex');
 }
 async function confinedPath(root, relative) {
   if (!relative || relative.includes('\\') || relative.includes('\0') || path.isAbsolute(relative) || relative.split('/').includes('..')) throw new Error('非法资源路径');
@@ -93,4 +119,4 @@ async function confinedPath(root, relative) {
   if(rel.startsWith('..'+path.sep)||rel==='..'||path.isAbsolute(rel))throw new Error('资源超出文档目录');
   return resolved;
 }
-module.exports={decodeDocument,encodeDocument,applyDocumentChanges,fileHash,atomicSave,confinedPath};
+module.exports={documentDecoder,decodeDocument,encodeDocument,applyDocumentChanges,fileHash,atomicSave,confinedPath};

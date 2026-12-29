@@ -4,6 +4,7 @@ const path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {fileURLToPath}=require('node:url');
 const {decodeDocument,encodeDocument,applyDocumentChanges,fileHash,atomicSave,confinedPath}=require('./files.cjs');
+const {openDocumentFile}=require('./document-cache.cjs');
 const {openDefaultAppSettings}=require('./windows/default-app.cjs');
 const UI='markdownre://ui/index.html';
 const START_PAGE=UI+'?start';
@@ -20,6 +21,7 @@ const tabs=require('./tabs.cjs').createTabManager({
   confirmClose, updateChecks:updateWindowChecks,
   dispose(doc) {
     documents.delete(doc.id);
+    releaseSource(doc);
     if(!doc.view.webContents.isDestroyed())doc.view.webContents.close();
     makeMenu();
   }
@@ -40,9 +42,54 @@ if(!app.requestSingleInstanceLock()) {app.quit();} else {
 }
 app.on('window-all-closed',()=>app.quit());
 function documentArgs(args) {return args.slice(app.isPackaged?1:2).filter(arg=>!arg.startsWith('-')&&/\.(md|markdown|mdown|txt)$/i.test(arg)).map(file=>file.startsWith('file:')?fileURLToPath(file):path.resolve(file));}
-function send(doc,message){if(!doc.win.isDestroyed())doc.view.webContents.send('native-message',message);}
+function send(doc,message){if(!doc.win.isDestroyed()&&!doc.view.webContents.isDestroyed())doc.view.webContents.send('native-message',message);}
 function updateTitle(doc){tabs.refresh(doc.win);}
+// A save in progress owns an extra reference until the atomic write finishes.
+function closeSource(source) { void source.close().catch(() => {}); }
+function releaseSource(doc) {
+  const source = doc.source;
+  doc.source = null;
+  if (source && !doc.saving) closeSource(source);
+}
+async function readSource(doc, {sourceId, request, start, length}) {
+  if (typeof sourceId !== 'string' || !Number.isSafeInteger(request)) return;
+  const reply = {type:'sourceRange', sourceId, request};
+  const source = doc.source;
+  try {
+    if (!source || source.id !== sourceId) throw new Error(t('renderFailed'));
+    const text = await source.read(start, length);
+    if (source !== doc.source) throw new Error(t('renderFailed'));
+    reply.text = text;
+  } catch (error) { reply.error = localizedError(error); }
+  if (documents.has(doc.id)) send(doc, reply);
+}
+async function openSource(doc, {sourceId}) {
+  if (typeof sourceId !== 'string') return;
+  const reply = {type:'sourceText', sourceId};
+  const source = doc.source;
+  if (!source || source.id !== sourceId || doc.closing || doc.reloading) {
+    send(doc, {...reply, error:t('loadEditorFailed')});
+    return;
+  }
+  if (doc.openingSource) return;
+  doc.openingSource = true;
+  try {
+    const text = await source.text();
+    if (!documents.has(doc.id)) return;
+    if (source !== doc.source || doc.closing || doc.reloading) throw new Error(t('loadEditorFailed'));
+    // Enqueue the complete text before committing the transition. On failure
+    // the current preview keeps its snapshot and can try again.
+    send(doc, {...reply, text});
+    doc.text = doc.savedText = text;
+    releaseSource(doc);
+  } catch (error) {
+    if (documents.has(doc.id)) send(doc, {...reply, error:localizedError(error)});
+  } finally {
+    doc.openingSource = false;
+  }
+}
 function documentChanged(doc, message) {
+  if (doc.source) return;
   const full = typeof message.text === 'string';
   if (!full && doc.needsResync) return;
   const text = full ? message.text : applyDocumentChanges(doc.text, message);
@@ -96,18 +143,27 @@ async function choosePDFExport(doc){
 }
 async function save(doc,saveAs=false) {
   if(doc.saving || doc.reloading)return false;doc.saving=true;
+  const source = doc.source;
   try {
-    const text=await snapshot(doc);doc.text=text;
+    const text = source ? undefined : await snapshot(doc);
+    if (!source) doc.text = text;
     let file=doc.file;
     if(!file||saveAs){const result=await dialog.showSaveDialog(doc.win,{defaultPath:file||`${t('untitled')}.md`,filters:[{name:'Markdown',extensions:['md']},...(saveAs?[{name:'PDF',extensions:['pdf']}]:[]),{name:t('textFiles'),extensions:['txt']}],properties:['showOverwriteConfirmation']});if(result.canceled)return false;file=result.filePath;if(saveAs&&path.extname(file).toLowerCase()==='.pdf'){await exportPDF(doc,file);return false;}}
     const current=await fileHash(file);
     if(file===doc.file&&current!==doc.format.hash){const r=await dialog.showMessageBox(doc.win,{type:'warning',message:t('changedOrDeleted'),buttons:[t('cancel'),t('overwrite')],defaultId:0,cancelId:0});if(r.response!==1)return false;}
-    const data=encodeDocument(text,doc.format);const hash=await atomicSave(file,data,current);
+    const data = source ? source.encoded(doc.format) : encodeDocument(text, doc.format);
+    const hash = await atomicSave(file, data, current);
     const renamed = doc.file !== file;
-    doc.file=file;doc.savedText=text;doc.format.hash=hash;updateTitle(doc);app.addRecentDocument(file);
+    // A concurrent editor transition has already set savedText to the exact
+    // snapshot. Never overwrite it or the user's subsequent edits.
+    if (!source) doc.savedText = text;
+    doc.file=file;doc.format.hash=hash;updateTitle(doc);app.addRecentDocument(file);
     if (renamed) makeMenu();
     send(doc,{type:'documentBase',base:`markdownre://document/${doc.token}/`});return true;
-  } catch(error){await errorBox(doc,error);return false;} finally{doc.saving=false;}
+  } catch(error){await errorBox(doc,error);return false;} finally {
+    doc.saving = false;
+    if (source && source !== doc.source) closeSource(source);
+  }
 }
 async function reloadDocument(doc) {
   if (doc.reloading) return;
@@ -128,6 +184,7 @@ async function reloadDocument(doc) {
       if (choice.response !== 1) return;
     }
     const {text, ...format} = decodeDocument(await fs.readFile(doc.file));
+    releaseSource(doc);
     doc.format = format;
     doc.text = doc.savedText = result.text = text;
     updateTitle(doc);
@@ -139,6 +196,7 @@ async function reloadDocument(doc) {
   }
 }
 async function confirmClose(doc){
+  if (doc.source) return true;
   try {doc.text=await snapshot(doc);updateTitle(doc);}catch(error){await errorBox(doc,error);return false;}
   if(doc.text===doc.savedText)return true;
   const r=await dialog.showMessageBox(doc.win,{type:'question',message:t('saveChanges'),detail:doc.file || `${t('untitled')}.md`,buttons:[t('save'),t('cancel'),t('discard')],defaultId:0,cancelId:1});
@@ -174,6 +232,7 @@ async function showStartPage() {
 }
 
 async function openDocument(file, win){
+  let pending, doc;
   try {
     if (win?.isDestroyed() || win?.closing) return;
     if (file) {
@@ -182,19 +241,28 @@ async function openDocument(file, win){
       const existing=[...documents.values()].find(doc=>doc.file===file);
       if(existing){tabs.focus(existing);return;}
     }
-    const {text, ...format}=file?decodeDocument(await fs.readFile(file)):{text:'',encoding:'utf8',bom:false,newline:'\n',hash:null};
+    pending = file ? await openDocumentFile(file) : {text:'', format:{encoding:'utf8',bom:false,newline:'\n',hash:null}};
     if (win?.isDestroyed() || win?.closing) return;
+    // Another request might have opened the same file while we decoded it.
+    const duplicate = file && [...documents.values()].find(item => item.file === file);
+    if (duplicate) { tabs.focus(duplicate); return; }
     const view=createAppView(UI);
     const contents=view.webContents;
-    const doc={view,id:contents.id,file,format,text,savedText:text,needsResync:false,token:randomUUID(),requests:new Map(),closing:false,ready:false};
+    doc={view,id:contents.id,file,...pending,savedText:pending.text,needsResync:false,token:randomUUID(),requests:new Map(),closing:false,ready:false};
     documents.set(doc.id,doc);
     contents.on('render-process-gone',()=>{if(!doc.win.isDestroyed()){tabs.focus(doc);void errorBox(doc,new Error(t('editorStopped')));}});
     tabs.add(doc,win);
+    pending = null;
     makeMenu();
     await contents.loadURL(UI);
+    if (!documents.has(doc.id)) return;
     if(doc.win.active===doc)tabs.focus(doc);
     if(file)app.addRecentDocument(file);
-  }catch(error){dialog.showErrorBox(t('openFailed'),localizedError(error));}
+  } catch(error) {
+    if (!doc || documents.has(doc.id)) dialog.showErrorBox(t('openFailed'),localizedError(error));
+  } finally {
+    if (pending?.source) closeSource(pending.source);
+  }
 }
 const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp','.svg':'image/svg+xml','.avif':'image/avif','.ico':'image/x-icon','.woff':'font/woff','.woff2':'font/woff2','.ttf':'font/ttf'};
 async function resource(request){
@@ -287,7 +355,16 @@ async function start(){
     if (!doc || event.senderFrame.url!==UI) return;
     switch(message.type){
       case 'tab':tabs.handle(doc,message);break;
-      case 'ready':doc.ready=true;updateTitle(doc);send(doc,viewPreferences());send(doc,{type:'document',text:doc.text,hasFile:!!doc.file,base:`markdownre://document/${doc.token}/`});break;
+      case 'ready': {
+        doc.ready = true;
+        updateTitle(doc);
+        send(doc, viewPreferences());
+        const content = doc.source ? {source:{id:doc.source.id, length:doc.source.length}} : {text:doc.text};
+        send(doc, {type:'document', ...content, hasFile:!!doc.file, base:`markdownre://document/${doc.token}/`});
+        break;
+      }
+      case 'readSource':void readSource(doc, message);break;
+      case 'openSource':void openSource(doc, message);break;
       case 'changed':documentChanged(doc,message);break;
       case 'content': {
         const request = doc.requests.get(message.action);
