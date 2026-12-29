@@ -38,6 +38,7 @@ const path = require('node:path');
         return {exact:text === expected && (!edited || doc.text.includes('USER_EDIT')), operations:globalThis.operations};
       }, {value, edited});
       assert.equal(actual.exact, true, 'incorrect replacement or stale worker result');
+      if (edited) assert.ok(actual.operations.every(count => count === 1), 'typing caused a full resync');
       if (!edited) assert.deepEqual(actual.operations, Array(operations).fill(1), 'expected a single undoable edit per action');
     };
 

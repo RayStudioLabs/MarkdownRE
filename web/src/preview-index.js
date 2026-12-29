@@ -1,4 +1,4 @@
-import {scanFence} from './markdown-blocks.js';
+import {scanFence, stripQuotes} from './markdown-blocks.js';
 
 // A cheap structural pass, independent of the Markdown parser. Positions are
 // UTF-16 offsets in LF-normalized source, just like Monaco's change events.
@@ -11,7 +11,8 @@ const copyText = value => value.split('').join('');
 
 function htmlBlock(value) {
   if (!value.includes('<')) return null;
-  const start = /^(?: {0,3}>[ \t]?)*(?: {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]{1,4})? {0,3}<(!--|(?:script|template|style|textarea|pre)(?=[ \t>]|$))/i.exec(value);
+  const {line} = stripQuotes(value);
+  const start = /^(?: {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]{1,4})? {0,3}<(!--|(?:script|template|style|textarea|pre)(?=[ \t>]|$))/i.exec(line);
   if (!start) return null;
   const tag = start[1].toLowerCase();
   const close = tag === '!--' ? /-->/ : new RegExp('</' + tag + '[ \\t]*>', 'i');

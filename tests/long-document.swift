@@ -94,7 +94,7 @@ guard reopened.source != nil && evaluate(reopened, "return document.querySelecto
 }
 checkHeading(reopened, "First")
 let oldID = reopened.source?.id
-let refreshed = edited.replacingOccurrences(of: "# First", with: "# Refreshed")
+let refreshed = "\u{feff}\n" + edited.replacingOccurrences(of: "# First", with: "# Refreshed")
 try (bom + Data(refreshed.utf8)).write(to:file, options:.atomic)
 guard evaluate(reopened, "document.querySelector('#reload-file').click(); return true") else { fail("Cannot refresh") }
 checkHeading(reopened, "Refreshed")

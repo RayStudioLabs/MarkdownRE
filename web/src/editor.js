@@ -28,10 +28,14 @@ export function updateEditorSize(editor, large) {
   editor.updateOptions(sizeOptions(large));
 }
 
+// The host has already removed the file's byte-order mark. Monaco consumes
+// one leading U+FEFF on model creation/reset, so shield a literal first unit.
+const modelInput = text => text.startsWith('\uFEFF') ? '\uFEFF' + text : text;
+
 // Only reset EOL at initialization or explicit replacement, never during edits.
 // Even single-line models must use LF on Windows for the native delta offsets.
 export function setEditorText(editor, text) {
-  editor.setValue(text);
+  editor.setValue(modelInput(text));
   editor.getModel().setEOL(monaco.editor.EndOfLineSequence.LF);
 }
 
@@ -39,7 +43,7 @@ export function createEditor(container, theme, text) {
   setEditorTheme(theme);
   const large = isLargeText(text);
   const editor = monaco.editor.create(container, {
-    value: text, language: 'markdown', theme: 'markdownre-preset',
+    value: modelInput(text), language: 'markdown', theme: 'markdownre-preset',
     automaticLayout: true, minimap: {enabled: false}, ...sizeOptions(large),
     fontSize: 14, scrollBeyondLastLine: false,
   });

@@ -513,7 +513,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         set {
             if let snapshot = source {
                 guard let original = try? snapshot.materialize() else { return }
-                setDocument(.text(original, snapshot.format, modifiedAt))
+                setDocument(.text(original, snapshot.format, revision))
             }
             buffer.change(["text": newValue])
         }
@@ -523,7 +523,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     var encoding: String.Encoding = .utf8
     var byteOrderMark = Data()
     var newline = "\n"
-    var modifiedAt: Date?
+    private var revision: DocumentRevision?
     var ready = false
     fileprivate var showRequested = false
     var closed: (() -> Void)?
@@ -573,10 +573,6 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             self.showError(tr("editorFailed"))
         }
     }
-    private func modificationDate(_ file: URL) -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
-    }
-
     private func setDocument(_ input: DocumentSource) {
         let format: DocumentDecoder
         openingSource = nil
@@ -584,12 +580,12 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         case .preview(let snapshot):
             source = snapshot
             format = snapshot.format
-            modifiedAt = snapshot.modifiedAt
+            revision = snapshot.revision
             buffer.reset(to: "")
-        case .text(let contents, let decoder, let date):
+        case .text(let contents, let decoder, let stamp):
             source = nil
             format = decoder
-            modifiedAt = date
+            revision = stamp
             buffer.reset(to: contents)
         }
         newline = format.newline
@@ -843,24 +839,26 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             if chooser?.popup.indexOfSelectedItem == 1 { exportPDF(to: selected); return false }
         }
         guard let file = destination else { return false }
-        if !asNew, file == url, let oldDate = modifiedAt, let current = modificationDate(file), current != oldDate {
+        let current = DocumentRevision(file)
+        if !asNew, file == url, current != revision {
             let alert = NSAlert(); alert.messageText = tr("changedExternally"); alert.informativeText = tr("confirmOverwrite"); alert.addButton(withTitle:tr("cancel")); alert.addButton(withTitle:tr("overwrite"))
             if alert.runModal() != .alertSecondButtonReturn { return false }
         }
         guard checkSync() else { return false }
         do {
             if let source = source {
-                try source.save(to: file)
+                try source.save(to: file, replacing: current)
             } else {
                 let snapshot = buffer.text
                 let output = newline == "\n" ? snapshot : snapshot.replacingOccurrences(of:"\n",with:newline)
                 guard var data = output.data(using:encoding) else { showError(tr("saveEncoding")); return false }
                 if !byteOrderMark.isEmpty { data.insert(contentsOf: byteOrderMark, at: 0) }
+                guard current == DocumentRevision(file) else { throw CocoaError(.fileWriteFileExists) }
                 try data.write(to:file,options:.atomic)
                 buffer.reset(to: snapshot)
             }
             let pathChanged = url != file
-            url = file; modifiedAt = modificationDate(file)
+            url = file; revision = DocumentRevision(file)
             server.setFolder(file.deletingLastPathComponent(),for:id); updateTitle()
             if pathChanged { send(["type":"documentBase", "base":server.origin + "doc/\(id)/"]) }
             (NSApp.delegate as? AppDelegate)?.recordRecent(file)

@@ -34,11 +34,13 @@ for (encoding, mark) in formats {
             }
         }
         let cache = try DocumentCache(input)
-        try cache.save(to: copy)
+        try cache.save(to: copy, replacing: DocumentRevision(copy))
         try check(Data(contentsOf: copy) == raw)
         try Data("replaced".utf8).write(to: input)
         try check(cache.materialize().utf16.elementsEqual(text.utf16))
-        try cache.save(to: input)
+        rejected { try cache.save(to: input, replacing: cache.revision) }
+        try check(Data(contentsOf: input) == Data("replaced".utf8))
+        try cache.save(to: input, replacing: DocumentRevision(input))
         try check(Data(contentsOf: input) == raw)
     }
 }
@@ -69,8 +71,20 @@ guard case .text(let reloaded, _, _) = try DocumentSource.read(input, allowCache
     fatalError("Explicit reload must return the complete source")
 }
 try check(reloaded == large)
-try cached.save(to: copy)
+try cached.save(to: copy, replacing: DocumentRevision(copy))
 try check(Data(contentsOf: copy) == largeData)
+// A replacement may preserve both the original mtime and file length.
+let fm = FileManager.default
+let date = try fm.attributesOfItem(atPath: input.path)[.modificationDate] as! Date
+let external = Data(repeating: 66, count: largeData.count)
+try external.write(to: input, options: .atomic)
+try fm.setAttributes([.modificationDate:date], ofItemAtPath:input.path)
+try check(DocumentRevision(input) != cached.revision)
+rejected { try cached.save(to: input, replacing: cached.revision) }
+try check(Data(contentsOf: input) == external)
+try fm.removeItem(at: input)
+rejected { try cached.save(to: input, replacing: cached.revision) }
+try check(!fm.fileExists(atPath: input.path))
 try Data("reload".utf8).write(to: input)
 guard case .text("reload", _, _) = try DocumentSource.read(input) else { fatalError("Expected normal reload") }
 try check(cached.read(start: limit - 1, length: 2) == "🚀")

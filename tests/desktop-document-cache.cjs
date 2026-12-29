@@ -10,7 +10,8 @@ const assert = require('node:assert/strict');
   // Split a search match across two 256 Ki-unit reads, and preserve UTF-16BE.
   const row = '中文 😀 Markdown paragraph.\n\n';
   const gap = n => row.repeat(Math.floor(n / row.length)).padEnd(n, ' ');
-  const start = '# Start\n\n';
+  // A literal U+FEFF after the file BOM is part of the editor text.
+  const start = '\uFEFF\n# Start\n\n';
   const text = start + gap(262144 - start.length - 5) + '\n\n# BoundaryTitle\n\n' +
     '## Further\n\n' + 'long text and more words\n\n'.repeat(30000) + '## End';
   assert.equal(text.indexOf('BoundaryTitle'), 262143);

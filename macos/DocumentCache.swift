@@ -74,9 +74,28 @@ struct DocumentDecoder {
     }
 }
 
+// Editors can atomically replace a file while preserving its length and
+// modification time. Compare identity and change time without rereading it.
+struct DocumentRevision: Equatable {
+    let device: dev_t, inode: ino_t, size: off_t
+    let modifiedSeconds: Int, modifiedNanos: Int, changedSeconds: Int, changedNanos: Int
+
+    init?(_ url: URL) {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanos = info.st_mtimespec.tv_nsec
+        changedSeconds = info.st_ctimespec.tv_sec
+        changedNanos = info.st_ctimespec.tv_nsec
+    }
+}
+
 enum DocumentSource {
     case preview(DocumentCache)
-    case text(String, DocumentDecoder, Date?)
+    case text(String, DocumentDecoder, DocumentRevision?)
 
     static func read(_ file: URL, allowCache: Bool = true) throws -> DocumentSource {
         if allowCache && DocumentCache.eligible(file) {
@@ -89,11 +108,12 @@ enum DocumentSource {
                 // in-memory path as smaller files and explicit reloads.
             }
         }
-        let date = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+        let revision = DocumentRevision(file)
         let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
         var format = DocumentDecoder(header: bytes)
         let text = try format.decode(bytes.dropFirst(format.byteOrderMark.count), final: true)
-        return .text(text, format, date)
+        guard revision == DocumentRevision(file) else { throw CocoaError(.fileReadUnknown) }
+        return .text(text, format, revision)
     }
 }
 
@@ -105,7 +125,7 @@ final class DocumentCache {
     let id = UUID().uuidString
     let length: Int
     let format: DocumentDecoder
-    let modifiedAt: Date?
+    let revision: DocumentRevision
     private let file: FileHandle
 
     static func eligible(_ url: URL) -> Bool {
@@ -130,8 +150,7 @@ final class DocumentCache {
 
     init(_ url: URL, blockSize: Int = 256 * 1024) throws {
         guard blockSize > 0 else { throw CocoaError(.fileReadUnknown) }
-        let fm = FileManager.default
-        let attributes = try fm.attributesOfItem(atPath: url.path)
+        guard let original = DocumentRevision(url) else { throw CocoaError(.fileReadUnknown) }
         let source = try FileHandle(forReadingFrom: url)
         defer { try? source.close() }
         let storage = try Self.scratchFile()
@@ -158,17 +177,13 @@ final class DocumentCache {
             }
         }
         try append(Data(), final: true)
-        let current = try fm.attributesOfItem(atPath: url.path)
-        guard (attributes[.size] as? NSNumber)?.intValue == consumed,
-              (current[.size] as? NSNumber)?.intValue == consumed,
-              attributes[.modificationDate] as? Date == current[.modificationDate] as? Date,
-              attributes[.systemFileNumber] as? NSNumber == current[.systemFileNumber] as? NSNumber else {
+        guard original.size == consumed, original == DocumentRevision(url) else {
             throw CocoaError(.fileReadUnknown)
         }
         file = storage
         length = units
         format = decoder
-        modifiedAt = attributes[.modificationDate] as? Date
+        revision = original
     }
 
     func read(start: Int, length count: Int) throws -> String {
@@ -215,9 +230,9 @@ final class DocumentCache {
 
     // Save or Save As from preview without retaining the full file. Prepare
     // the new contents on the destination volume before atomic replacement.
-    func save(to destination: URL) throws {
+    func save(to destination: URL, replacing original: DocumentRevision?) throws {
         let fm = FileManager.default
-        let original = try? fm.attributesOfItem(atPath: destination.path)
+        guard original == DocumentRevision(destination) else { throw CocoaError(.fileWriteFileExists) }
         let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destination, create: true)
         defer { try? fm.removeItem(at: staging) }
         let temporary = staging.appendingPathComponent("document")
@@ -239,12 +254,7 @@ final class DocumentCache {
             throw error
         }
         if let original = original {
-            let current = try fm.attributesOfItem(atPath: destination.path)
-            guard original[.modificationDate] as? Date == current[.modificationDate] as? Date,
-                  original[.size] as? NSNumber == current[.size] as? NSNumber,
-                  original[.systemFileNumber] as? NSNumber == current[.systemFileNumber] as? NSNumber else {
-                throw CocoaError(.fileWriteFileExists)
-            }
+            guard original == DocumentRevision(destination) else { throw CocoaError(.fileWriteFileExists) }
             _ = try fm.replaceItemAt(destination, withItemAt: temporary)
         } else {
             // moveItem also refuses to clobber a destination created during the write.

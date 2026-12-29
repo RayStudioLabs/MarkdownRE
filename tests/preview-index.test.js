@@ -102,3 +102,9 @@ test('list and quote fences spanning pages keep their Markdown examples inert', 
   const implicit = '> ~~~\n' + '> code\n'.repeat(160) + '# outside\n';
   assert.deepEqual(verify(implicit).headings.map(h => h.title), ['outside']);
 });
+
+test('deeply quoted non-HTML and long invalid table rows leave the index usable', () => {
+  const expected = '# Still visible\n';
+  const heavy = '> '.repeat(4000) + '<x>\n| Header |\n|---' + ' '.repeat(20000) + 'x\n';
+  assert.deepEqual(verify(heavy + expected).headings, [{line:4, level:1, title:'Still visible'}]);
+});
