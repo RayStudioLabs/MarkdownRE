@@ -330,7 +330,7 @@ const path = require('node:path');
     await page.keyboard.down('Alt');
     await clickLineStart('two');
     await page.keyboard.up('Alt');
-    const multiple = '多光标😀\n'.repeat(5000);
+    const multiple = '多光标😀\n'.repeat(24000);
     await paste(multiple);
     await ready();
     await save(multiple+'one\n'+multiple+'two');
@@ -345,11 +345,15 @@ const path = require('node:path');
     await page.waitForFunction(() => document.getElementById('find-count').textContent === '1 / 1200');
     if (await page.locator('#replace-value').isHidden()) await page.locator('#toggle-replace').click();
     await page.locator('#replace-value').fill(afterReplace);
+    await app.evaluate(() => { globalThis.actions = []; });
     await page.locator('#replace-all').click();
     await ready();
     await page.waitForFunction(() => +document.getElementById('editor').dataset.modelUnits <= 131072);
     await page.locator('#find-close').click();
     await save((afterReplace + '\n').repeat(1200));
+    const growing = await app.evaluate(() => globalThis.actions);
+    assert.ok(growing.every(([version, size]) => Number.isInteger(version) && size === 0),
+      'Replace all must switch to streaming before building a large Monaco edit');
     await history('undo');
     await save(beforeReplace);
 

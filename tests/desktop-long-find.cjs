@@ -87,6 +87,12 @@ const path = require('node:path');
     await locate('find-regex').click();
     await query.fill('(?<letter>x)(9)');
     await count('1 / 1000000');
+    await query.press('Shift+Enter');
+    await count('1000000 / 1000000');
+    await page.waitForFunction(() => Number(document.getElementById('editor').dataset.firstLine) > 99000);
+    await query.press('Enter');
+    await count('1 / 1000000');
+    await page.waitForFunction(() => document.getElementById('editor').dataset.firstLine === '1');
     await replaceAndUndo('$2$<letter>', '9x', 3);
     assert.equal(await page.evaluate(() => window.replacementJobs), 2);
 
