@@ -20,6 +20,8 @@ MarkdownRE 是 RayStudioLabs 开发的免费开源 Markdown 阅读和编辑器�
 
 ## 标签页和窗口
 
+选择「文件 → 新建」或按 ⌘N（Windows / Linux 为 Ctrl+N），直接在当前文档窗口添加并选中空白标签。新标签加载时，原标签栏保持可见。没有文档窗口时才新建窗口。
+
 Windows 和 Linux 上直接启动应用会显示「打开」和「新建」。通过「打开」选中的文件会在当前窗口的新标签页中显示。从文件管理器等外部入口打开的文档默认加入最近使用的文档窗口。再次打开同一文件会切换到已有标签。标签上的圆点表示有未保存的修改，鼠标移到圆点上可关闭该页。文件名过长时会显示省略号，悬停可查看完整名称。标签较多时可在标签栏滚动浏览。
 
 - **拆出窗口**　把标签拖离标签栏，在空白处松开。
@@ -71,7 +73,7 @@ open build/MarkdwonRE.app
 验证开发包与安装镜像的标识、图标及签名：
 
 ```sh
-./tests/macos-packaging.sh build/MarkdownRE-0.10.0-arm64.dmg
+./tests/macos-packaging.sh build/MarkdownRE-0.10.1-arm64.dmg
 ```
 
 该检查只挂载镜像到临时目录，不安装或启动应用。
