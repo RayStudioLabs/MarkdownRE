@@ -35,8 +35,12 @@ function fixture() {
     await application.evaluate(({dialog, ipcMain}) => {
       dialog.showMessageBox = async () => ({response:2});
       globalThis.edits = [];
+      globalThis.stages = [];
       ipcMain.on('app-message', (_event, message) => {
-        if (message.type === 'editSource') globalThis.edits.push([null, message.append.length]);
+        if (message.type === 'stageSource') globalThis.stages.push([message.offset, message.text.length]);
+        if (message.type === 'editSource' && !message.promote) {
+          globalThis.edits.push([message.stagedLength ?? null, message.append.length]);
+        }
         if (message.type === 'changed') globalThis.edits.push([message.text?.length ?? null, message.changes?.[0]?.text.length ?? null]);
       });
     });
@@ -88,10 +92,18 @@ function fixture() {
     assert.equal((await fs.stat(file)).size, bytes, 'immediate save must include the last edit');
     assert.ok((await fs.readFile(file, 'utf8')) === expected, 'saved contents changed');
     const edits = await application.evaluate(() => globalThis.edits);
-    assert.deepEqual(edits.slice(0,3), [[null, text.length], [null,0], [null,0]], 'once-only paste and metadata-only undo/redo');
-    assert.ok(edits.every(([full]) => full === null), 'queued changes should not trigger full resynchronization ' + JSON.stringify(edits));
+    const stages = await application.evaluate(() => globalThis.stages);
+    let units = 0;
+    for (const [offset, count] of stages) {
+      assert.equal(offset, units);
+      assert.ok(count > 0 && count <= 65536);
+      units += count;
+    }
+    assert.equal(units, text.length);
+    assert.deepEqual(edits.slice(0,3), [[text.length,0], [null,0], [null,0]], 'single staged paste and metadata-only undo/redo');
+    assert.ok(edits.slice(1).every(([full]) => full === null), 'queued changes should not trigger full resynchronization ' + JSON.stringify(edits));
     assert.deepEqual(edits.at(-1), [null, 1], 'typing should transfer one character, not the whole document');
-    console.log('Paste to two animation frames', {lines:100000, bytes, ms, rendererMiB:await memory(), before});
+    console.log('Paste to two animation frames', {lines:100000, bytes, ms, chunks:stages.length, rendererMiB:await memory(), before});
 
     await layout('horizontal');
     await ready();
@@ -150,9 +162,20 @@ function fixture() {
     await scroll(0);
     await waitText('Print start');
     assert.ok(!(await preview.innerText()).includes('Print end'));
-    const html = await page.evaluate(() => window.preparePDFExport());
-    assert.match(html, /Print start[\s\S]+Print between[\s\S]+Print end/);
-    assert.doesNotMatch(html, /class="preview-page"/);
+    const headings = await page.evaluate(async () => {
+      const result = [];
+      await window.beginPDFExport();
+      try {
+        for (;;) {
+          const {done, html} = await window.nextPDFExport();
+          if (done) break;
+          if (html.includes('class="preview-page"')) throw new Error('Printed virtual preview');
+          result.push(...html.match(/Print (start|between|end)/g) || []);
+        }
+        return result;
+      } finally { await window.finishPDFExport(); }
+    });
+    assert.deepEqual(headings, ['Print start', 'Print between', 'Print end']);
     console.log('PASS virtual outline, dense final page, complete export beyond the viewport');
     await fs.writeFile(file, '# Small again');
     await page.locator('#reload-file').click();

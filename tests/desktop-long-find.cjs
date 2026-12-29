@@ -58,12 +58,15 @@ const path = require('node:path');
       const post = Worker.prototype.postMessage;
       window.replacementJobs = 0;
       Worker.prototype.postMessage = function(data, ...rest) {
-        if (data?.replacement && data.last) {
+        if (data?.type === 'start' && data.replacement) {
           window.replacementJobs++;
           if (window.holdReplacement) {
             window.holdReplacement = false;
             const handler = this.onmessage;
-            this.onmessage = event => { window.releaseReplacement = () => handler.call(this, event); };
+            this.onmessage = event => {
+              if (event.data.type === 'done') window.releaseReplacement = () => handler.call(this, event);
+              else handler.call(this, event);
+            };
           }
         }
         return post.call(this, data, ...rest);

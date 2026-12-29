@@ -51,8 +51,16 @@ const {_electron} = require('playwright');
     await entries.last().click();
     await page.waitForFunction(()=>document.querySelector('.outline-entry:last-child')?.getAttribute('aria-current')==='true');
     if (process.env.MARKDOWNRE_OUTLINE_SCREENSHOT) await page.screenshot({path:process.env.MARKDOWNRE_OUTLINE_SCREENSHOT});
-    const printHtml = await page.evaluate(()=>window.preparePDFExport());
-    assert(!printHtml.includes('outline-panel')&&!printHtml.includes('outline-entry'),'outline must not be printed');
+    assert(await page.evaluate(async () => {
+      await window.beginPDFExport();
+      try {
+        for (;;) {
+          const {done, html} = await window.nextPDFExport();
+          if (done) return true;
+          if (html.includes('outline-panel') || html.includes('outline-entry')) return false;
+        }
+      } finally { await window.finishPDFExport(); }
+    }), 'outline must not be printed');
     await page.locator('[data-layout="horizontal"]').click();
     await drag(2000);
     const splitSizes = await page.evaluate(() => ({panel:document.querySelector('#outline-panel').getBoundingClientRect().width,pane:document.querySelector('#preview-pane').clientWidth,preview:document.querySelector('#preview').clientWidth}));
