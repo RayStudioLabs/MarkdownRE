@@ -3,7 +3,7 @@ const fs=require('node:fs/promises');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {fileURLToPath}=require('node:url');
-const {decodeDocument,encodeDocument,fileHash,atomicSave,confinedPath}=require('./files.cjs');
+const {decodeDocument,encodeDocument,applyDocumentChanges,fileHash,atomicSave,confinedPath}=require('./files.cjs');
 const {openDefaultAppSettings}=require('./windows/default-app.cjs');
 const UI='markdownre://ui/index.html';
 const START_PAGE=UI+'?start';
@@ -42,6 +42,21 @@ app.on('window-all-closed',()=>app.quit());
 function documentArgs(args) {return args.slice(app.isPackaged?1:2).filter(arg=>!arg.startsWith('-')&&/\.(md|markdown|mdown|txt)$/i.test(arg)).map(file=>file.startsWith('file:')?fileURLToPath(file):path.resolve(file));}
 function send(doc,message){if(!doc.win.isDestroyed())doc.view.webContents.send('native-message',message);}
 function updateTitle(doc){tabs.refresh(doc.win);}
+function documentChanged(doc, message) {
+  const full = typeof message.text === 'string';
+  if (!full && doc.needsResync) return;
+  const text = full ? message.text : applyDocumentChanges(doc.text, message);
+  if (text === null) {
+    doc.needsResync = true;
+    send(doc, {type:'requestResync'});
+    return;
+  }
+  const dirty = doc.text !== doc.savedText;
+  const edited = text !== doc.savedText;
+  doc.needsResync = false;
+  doc.text = edited ? text : doc.savedText;
+  if (dirty !== edited) updateTitle(doc);
+}
 const fileErrors={'无法识别文件编码，文件未打开。支持 UTF-8 和带 BOM 的 UTF-16。':'encodingError','文件包含混合换行符，暂无法安全编辑。':'mixedNewlines','文件在保存前再次发生变化，请重试。':'changedAgain','文件已被其他程序修改，未覆盖外部内容。':'changedBeforeSave','非法资源路径':'invalidResource','资源超出文档目录':'resourceOutside'};
 function localizedError(error){const message=error.message||String(error);return fileErrors[message]?t(fileErrors[message]):message;}
 function errorBox(doc,error){return dialog.showMessageBox(doc.win,{type:'error',message:localizedError(error)});}
@@ -97,6 +112,12 @@ async function save(doc,saveAs=false) {
 async function reloadDocument(doc) {
   if (doc.reloading) return;
   const result = {type:'reloadFinished', hasFile:!!doc.file};
+  if (doc.needsResync) {
+    // Do not discard an unacknowledged edit or race a pending snapshot.
+    send(doc, {type:'requestResync'});
+    send(doc, result);
+    return;
+  }
   if (!doc.file || doc.saving || doc.closing) { send(doc, result); return; }
   doc.reloading = true;
   try {
@@ -106,11 +127,9 @@ async function reloadDocument(doc) {
       });
       if (choice.response !== 1) return;
     }
-    const format = decodeDocument(await fs.readFile(doc.file));
+    const {text, ...format} = decodeDocument(await fs.readFile(doc.file));
     doc.format = format;
-    doc.text = format.text;
-    doc.savedText = format.text;
-    result.text = format.text;
+    doc.text = doc.savedText = result.text = text;
     updateTitle(doc);
   } catch (error) {
     await errorBox(doc, error);
@@ -163,11 +182,11 @@ async function openDocument(file, win){
       const existing=[...documents.values()].find(doc=>doc.file===file);
       if(existing){tabs.focus(existing);return;}
     }
-    const format=file?decodeDocument(await fs.readFile(file)):{text:'',encoding:'utf8',bom:false,newline:'\n',hash:null};
+    const {text, ...format}=file?decodeDocument(await fs.readFile(file)):{text:'',encoding:'utf8',bom:false,newline:'\n',hash:null};
     if (win?.isDestroyed() || win?.closing) return;
     const view=createAppView(UI);
     const contents=view.webContents;
-    const doc={view,id:contents.id,file,format,text:format.text,savedText:format.text,token:randomUUID(),requests:new Map(),closing:false,ready:false};
+    const doc={view,id:contents.id,file,format,text,savedText:text,needsResync:false,token:randomUUID(),requests:new Map(),closing:false,ready:false};
     documents.set(doc.id,doc);
     contents.on('render-process-gone',()=>{if(!doc.win.isDestroyed()){tabs.focus(doc);void errorBox(doc,new Error(t('editorStopped')));}});
     tabs.add(doc,win);
@@ -269,8 +288,15 @@ async function start(){
     switch(message.type){
       case 'tab':tabs.handle(doc,message);break;
       case 'ready':doc.ready=true;updateTitle(doc);send(doc,viewPreferences());send(doc,{type:'document',text:doc.text,hasFile:!!doc.file,base:`markdownre://document/${doc.token}/`});break;
-      case 'changed':if(typeof message.text==='string'){const dirty=doc.text!==doc.savedText;doc.text=message.text;if(dirty!==(doc.text!==doc.savedText))updateTitle(doc);}break;
-      case 'content':if(typeof message.text==='string'){const request=doc.requests.get(message.action);doc.requests.delete(message.action);request?.resolve(message.text);}break;
+      case 'changed':documentChanged(doc,message);break;
+      case 'content': {
+        const request = doc.requests.get(message.action);
+        if (!request || typeof message.text !== 'string') break;
+        doc.requests.delete(message.action);
+        if (doc.needsResync) documentChanged(doc, message);
+        request.resolve(message.text);
+        break;
+      }
       case 'openDocument':if(doc.win.active===doc)void chooseOpen(doc.win);break;
       case 'reloadDocument':void reloadDocument(doc);break;
       case 'saveDocument':void save(doc);break;

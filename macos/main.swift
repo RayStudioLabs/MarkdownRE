@@ -273,9 +273,9 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
     func refresh() {
         guard let current = selected else { return }
         window.title = current.name
-        window.isDocumentEdited = current.text != current.savedText
+        window.isDocumentEdited = current.isEdited
         window.representedURL = current.url
-        let items: [[String: Any]] = tabs.map { ["id":$0.tabID, "name":$0.name, "dirty":$0.text != $0.savedText] }
+        let items: [[String: Any]] = tabs.map { ["id":$0.tabID, "name":$0.name, "dirty":$0.isEdited] }
         current.send(["type":"tabs", "items":items, "active":current.tabID])
     }
 
@@ -299,7 +299,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
     func closeTab(_ doc: DocumentWindow) {
         guard tabs.contains(doc) else { return }
         if tabs.count == 1 { window.performClose(nil); return }
-        if doc.text != doc.savedText { doc.show() }
+        if doc.isEdited { doc.show() }
         guard doc.confirmClose() else { return }
         remove([doc])
         doc.dispose()
@@ -390,7 +390,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        for doc in tabs where doc.text != doc.savedText {
+        for doc in tabs where doc.isEdited {
             doc.show()
             if !doc.confirmClose() { return false }
         }
@@ -406,6 +406,82 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
     }
 }
 
+// NSString ranges and Monaco change offsets both count UTF-16 code units.
+// Keep the saved snapshot immutable and allocate the working copy lazily.
+final class DocumentBuffer {
+    private var saved: NSString = ""
+    private var working: NSMutableString?
+    private(set) var needsResync = false
+    var isEdited: Bool { needsResync || working != nil }
+    var savedText: String { saved as String }
+    var text: String { (working ?? saved) as String }
+
+    func reset(to value: String) {
+        saved = value as NSString
+        working = nil
+        needsResync = false
+    }
+
+    func change(_ message: [String: Any]) {
+        if let value = message["text"] as? String {
+            working = saved.isEqual(to: value) ? nil : NSMutableString(string: value)
+            needsResync = false
+        } else if !needsResync {
+            needsResync = !apply(message)
+        }
+    }
+
+    private func apply(_ message: [String: Any]) -> Bool {
+        func number(_ value: Any?) -> Int? {
+            guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+                  let count = n as? Int, count >= 0 else { return nil }
+            return count
+        }
+        let source: NSString = working ?? saved
+        func boundary(_ index: Int) -> Bool {
+            index == source.length || !(0xdc00...0xdfff).contains(source.character(at: index))
+        }
+        guard number(message["beforeLength"]) == source.length,
+              let length = number(message["length"]),
+              let changes = message["changes"] as? [[String: Any]], !changes.isEmpty else { return false }
+        // Validate the entire batch before touching the live buffer. Offsets
+        // are descending and relative to the same pre-edit document.
+        var edits: [(NSRange, String)] = []
+        var cursor = source.length, expected = cursor
+        for change in changes {
+            guard let start = number(change["rangeOffset"]), let count = number(change["rangeLength"]),
+                  count <= cursor - start, boundary(start), boundary(start + count),
+                  let value = change["text"] as? String, !value.utf8.contains(13) else { return false }
+            edits.append((NSRange(location: start, length: count), value))
+            expected += value.utf16.count - count
+            cursor = start
+        }
+        guard expected == length else { return false }
+
+        let result: NSMutableString
+        if edits.count == 1 && edits[0].0.length == source.length {
+            // Select-all paste (including into an empty document).
+            result = NSMutableString(string: edits[0].1)
+        } else if edits.count == 1 {
+            result = working ?? NSMutableString(string: savedText)
+            result.replaceCharacters(in: edits[0].0, with: edits[0].1)
+        } else {
+            // A large replace-all must not repeatedly move the entire suffix.
+            result = NSMutableString(capacity: length)
+            cursor = 0
+            for (range, value) in edits.reversed() {
+                result.append(source.substring(with: NSRange(location: cursor, length: range.location - cursor)))
+                result.append(value)
+                cursor = NSMaxRange(range)
+            }
+            result.append(source.substring(from: cursor))
+        }
+        // Exact UTF-16 comparison, and only when undo could have reached the saved size.
+        working = length == saved.length && result.isEqual(saved) ? nil : result
+        return true
+    }
+}
+
 final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     let id = UUID().uuidString
     let tabID = UUID().uuidString
@@ -417,8 +493,13 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     let web: WKWebView
     let loadingView: NSView
     var url: URL?
-    var text = ""
-    var savedText = ""
+    private let buffer = DocumentBuffer()
+    var text: String {
+        get { buffer.text }
+        set { buffer.change(["text": newValue]) }
+    }
+    var savedText: String { buffer.savedText }
+    var isEdited: Bool { buffer.isEdited }
     var encoding: String.Encoding = .utf8
     var byteOrderMark = Data()
     var newline = "\n"
@@ -478,38 +559,49 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
 
     private func readFile(_ file: URL) throws {
         let date = modificationDate(file)
-        let data = try Data(contentsOf: file)
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
         let format: String.Encoding
         let mark: Data
         if data.starts(with: [0xff, 0xfe]) {
-            format = .utf16LittleEndian; mark = data.prefix(2)
+            format = .utf16LittleEndian; mark = Data([0xff, 0xfe])
         } else if data.starts(with: [0xfe, 0xff]) {
-            format = .utf16BigEndian; mark = data.prefix(2)
+            format = .utf16BigEndian; mark = Data([0xfe, 0xff])
         } else {
-            format = .utf8; mark = data.starts(with: [0xef, 0xbb, 0xbf]) ? data.prefix(3) : Data()
+            format = .utf8; mark = data.starts(with: [0xef, 0xbb, 0xbf]) ? Data([0xef, 0xbb, 0xbf]) : Data()
         }
         guard let raw = String(data: data.dropFirst(mark.count), encoding: format) else {
             throw NSError(domain: "MarkdownRE", code: 2, userInfo: [NSLocalizedDescriptionKey: tr("encodingError")])
         }
-        let withoutCRLF = raw.replacingOccurrences(of: "\r\n", with: "")
-        let hasCRLF = raw.contains("\r\n"), hasCR = withoutCRLF.contains("\r"), hasLF = withoutCRLF.contains("\n")
-        if (hasCRLF && (hasCR || hasLF)) || (hasCR && hasLF) {
-            throw NSError(domain: "MarkdownRE", code: 3, userInfo: [NSLocalizedDescriptionKey: tr("mixedNewlines")])
+        var ending = "\n"
+        if raw.utf8.contains(13) {
+            ending = raw.utf8.contains(10) ? "\r\n" : "\r"
+            if ending == "\r\n" {
+                let other = raw.replacingOccurrences(of: "\r\n", with: "")
+                if other.utf8.contains(13) || other.utf8.contains(10) {
+                    throw NSError(domain: "MarkdownRE", code: 3, userInfo: [NSLocalizedDescriptionKey: tr("mixedNewlines")])
+                }
+            }
         }
         // Commit the new buffer and save format only after the entire read succeeds.
-        newline = hasCRLF ? "\r\n" : hasCR ? "\r" : "\n"
+        newline = ending
         encoding = format
         byteOrderMark = mark
         modifiedAt = date
-        text = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        savedText = text
+        buffer.reset(to: ending == "\n" ? raw : raw.replacingOccurrences(of: ending, with: "\n"))
+    }
+
+    private func checkSync() -> Bool {
+        guard buffer.needsResync else { return true }
+        send(["type": "requestResync"])
+        showError(tr("editorUnresponsive"))
+        return false
     }
 
     private func reloadDocument() {
         var result: [String: Any] = ["type": "reloadFinished", "hasFile": url != nil]
         defer { send(result) }
-        guard let file = url else { return }
-        if text != savedText {
+        guard let file = url, checkSync() else { return }
+        if isEdited {
             let alert = NSAlert()
             alert.messageText = tr("confirmReload")
             alert.addButton(withTitle: tr("cancel"))
@@ -603,11 +695,10 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         case "reloadDocument": reloadDocument()
         case "saveDocument": _ = save()
         case "changed":
-            if let value = data["text"] as? String {
-                let wasSaved = text == savedText
-                text = value
-                if wasSaved != (text == savedText) { updateTitle() }
-            }
+            let wasEdited = isEdited, syncing = buffer.needsResync
+            buffer.change(data)
+            if !syncing && buffer.needsResync { send(["type":"requestResync"]) }
+            if wasEdited != isEdited { updateTitle() }
         case "ratios":
             for key in ["horizontal","vertical"] { if let number = data[key] as? Double, (0.15...0.85).contains(number) { preferences.set(number,forKey:key) } }
         case "theme":
@@ -657,6 +748,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         if panel.runModal() == .OK, let file = panel.url { exportPDF(to: file) }
     }
     func save(asNew: Bool = false) -> Bool {
+        guard checkSync() else { return false }
         var destination = url
         if destination == nil || asNew {
             let panel = NSSavePanel(); panel.nameFieldStringValue = url?.lastPathComponent ?? (tr("untitled") + ".md"); panel.canCreateDirectories = true
@@ -671,13 +763,15 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             let alert = NSAlert(); alert.messageText = tr("changedExternally"); alert.informativeText = tr("confirmOverwrite"); alert.addButton(withTitle:tr("cancel")); alert.addButton(withTitle:tr("overwrite"))
             if alert.runModal() != .alertSecondButtonReturn { return false }
         }
-        let output = text.replacingOccurrences(of:"\n",with:newline)
+        guard checkSync() else { return false }
+        let snapshot = text
+        let output = newline == "\n" ? snapshot : snapshot.replacingOccurrences(of:"\n",with:newline)
         guard var data = output.data(using:encoding) else { showError(tr("saveEncoding")); return false }
-        data.insert(contentsOf: byteOrderMark, at: 0)
+        if !byteOrderMark.isEmpty { data.insert(contentsOf: byteOrderMark, at: 0) }
         do {
             try data.write(to:file,options:.atomic)
             let pathChanged = url != file
-            url = file; savedText = text; modifiedAt = modificationDate(file)
+            url = file; buffer.reset(to: snapshot); modifiedAt = modificationDate(file)
             server.setFolder(file.deletingLastPathComponent(),for:id); updateTitle()
             if pathChanged { send(["type":"documentBase", "base":server.origin + "doc/\(id)/"]) }
             (NSApp.delegate as? AppDelegate)?.recordRecent(file)
@@ -685,7 +779,8 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         } catch { showError("\(tr("saveFailed")): \(error.localizedDescription)"); return false }
     }
     func confirmClose() -> Bool {
-        guard text != savedText else { return true }
+        guard isEdited else { return true }
+        guard checkSync() else { return false }
         let alert = NSAlert(); alert.messageText = tr("saveChanges"); alert.informativeText = tr("loseChanges"); alert.addButton(withTitle:tr("save")); alert.addButton(withTitle:tr("cancel")); alert.addButton(withTitle:tr("discard"))
         switch alert.runModal() { case .alertFirstButtonReturn: return save(); case .alertThirdButtonReturn: return true; default: return false }
     }
@@ -841,7 +936,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func application(_ application: NSApplication, open urls: [URL]) { for url in urls { open(url) } }
     func application(_ sender: NSApplication, openFile filename: String) -> Bool { open(URL(fileURLWithPath:filename)); return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { for doc in windows where doc.text != doc.savedText { doc.show(); if !doc.confirmClose() { return .terminateCancel } }; return .terminateNow }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { for doc in windows where doc.isEdited { doc.show(); if !doc.confirmClose() { return .terminateCancel } }; return .terminateNow }
     weak var lastGroup: DocumentGroup?
     var active: DocumentWindow? { (NSApp.keyWindow?.delegate as? DocumentGroup)?.selected }
     func open(_ url: URL?) {
