@@ -1,18 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {compileReplacement, createFindOperation} from '../web/src/find-replace.js';
+import {compileReplacement} from '../web/src/find-replace.js';
+import {createFindOperation} from '../web/src/find-operation.js';
+import {FindIndex, requestPage} from '../web/src/find-index.js';
 
+// The fixture alone collects output chunks and pages for exact comparisons.
 function stream(text, size, options) {
-  const scan = createFindOperation(options);
-  for (let start = 0; ; ) {
-    let end = Math.min(start + size, text.length);
-    if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end])) end--;
-    const last = end === text.length;
-    const result = scan({start, text:text.slice(start, end), last});
-    if (last) return result;
-    assert.ok(result.more);
-    start = end;
+  const chunks = [];
+  function execute(page) {
+    const scan = createFindOperation({...options, length:text.length, page}, size);
+    let step = scan.next();
+    while (!step.done) {
+      const {type, start, length} = step.value;
+      if (type === 'read') {
+        assert.ok(start >= 0 && length > 0 && length <= 262144 && start + length <= text.length);
+        let end = start + length;
+        if (/[\uDC00-\uDFFF]/.test(text[end])) end--;
+        step = scan.next(/[\uDC00-\uDFFF]/.test(text[start]) ? null : text.slice(start, end));
+      } else {
+        assert.equal(type, 'write');
+        assert.ok(step.value.text.length <= 65536);
+        assert.doesNotMatch(step.value.text, /[\r]|^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/);
+        chunks.push(step.value.text);
+        step = scan.next();
+      }
+    }
+    return step.value;
   }
+  const result = execute();
+  if (options.replacement) return {text:chunks.join(''), chunks};
+  const matches = [...result.pairs];
+  while (matches.length < result.count * 2) matches.push(...execute(requestPage(matches.length/2, result)).pairs);
+  return {matches};
 }
 function replaceMatches(text, pattern, replacement) {
   return stream(text, 6, {pattern, replacement}).text;
@@ -75,8 +94,19 @@ test('empty logical document and zero-width regex can still be searched and repl
 });
 
 test('distant disk matches never wrap to a 32-bit offset', () => {
-  const scan = createFindOperation({pattern:/x/gu, width:1});
+  const index = new FindIndex(0);
   const start = 2 ** 32;
-  assert.ok(scan({text:'x', start:0, last:false}).more);
-  assert.deepEqual([...scan({text:'xx', start, last:true}).matches], [0,1, start,start+1, start+1,start+2]);
+  index.record(0,1);
+  index.record(start,start+1);
+  index.record(start+1,start+2);
+  assert.deepEqual([...index.result().pairs], [0,1, start,start+1, start+1,start+2]);
+});
+
+test('replacement streams scalar-safe LF chunks even at template and capture boundaries', () => {
+  const pattern = /(?<range>START[\s\S]+?END)/gmu;
+  const text = '😀START' + '🚀正文\n'.repeat(50000) + 'END!!';
+  const template = 'q'.repeat(65535) + '😀\r\n$<range>-$&\r$1';
+  const {text:output, chunks} = stream(text, 65536, {pattern,replacement:{template,regex:true}});
+  assert.equal(output, text.replace(pattern, template).replace(/\r\n?/g,'\n'));
+  assert.ok(chunks.length > 10);
 });
