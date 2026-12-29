@@ -2,7 +2,7 @@ import FindWorker from './find-worker.js?worker';
 import {readSize} from './document-source.js';
 
 // Keep offsets, not a RegExp match object (with its input) per occurrence.
-export function searchDocument({getText, source, width, pattern, finish, fail}) {
+export function runFind({getText, source, width, pattern, replacement, finish, fail}) {
   let worker, start = 0, cancelled = false;
   const timer = setTimeout(() => {
     try {
@@ -12,13 +12,13 @@ export function searchDocument({getText, source, width, pattern, finish, fail}) 
         if (data.more) read();
         else {
           cancel();
-          finish(data.matches);
+          finish(replacement ? data.text : data.matches);
         }
       };
-      worker.onerror = failed;
+      worker.onerror = worker.onmessageerror = failed;
       read();
     } catch { failed(); }
-  }, 120);
+  }, replacement ? 0 : 120);
 
   function cancel() {
     cancelled = true;
@@ -35,7 +35,7 @@ export function searchDocument({getText, source, width, pattern, finish, fail}) 
       const text = source ? await source.read(start, Math.min(readSize, source.length - start)) : getText();
       if (cancelled) return;
       const end = start + text.length;
-      worker.postMessage({pattern, width, start, text, last:!source || end === source.length});
+      worker.postMessage({pattern, width, start, text, replacement, last:!source || end === source.length});
       start = end;
     } catch { failed(); }
   }
