@@ -1,59 +1,130 @@
-// The native host owns an immutable, document-scoped snapshot. Offsets in
-// this protocol are UTF-16 code units, never byte offsets or filesystem paths.
+import {PieceDocument} from './piece-document.js';
+
+// No paths cross this bridge. All positions are logical LF-normalized UTF-16
+// offsets except the physical pairs and append position in editSource.
 export const readSize = 256 * 1024;
 let nextRequest = 0;
 
-export function documentSource({id, length}, bridge, failed) {
-  const pending = new Map();
-  let full, closed = false;
-  function request(key, type, data) {
-    if (closed) return Promise.reject(new Error(failed()));
+export function documentSource(metadata, bridge, failed, onFailure = () => {}) {
+  const {id} = metadata;
+  const book = new PieceDocument(metadata);
+  const pending = new Map(), writes = new Map(), reads = new Map();
+  let closed = false, indexTask, error, promote = !!metadata.promote;
+  function request(type, data) {
+    if (closed || error) return Promise.reject(new Error(error || failed()));
     return new Promise((resolve, reject) => {
-      // A successful open hands ownership to the editor and releases the
-      // snapshot in the host. Accept a late reply until close/reload.
-      const timer = key === 'full' ? null : setTimeout(() => {
-        pending.delete(key);
+      const request = ++nextRequest;
+      const timer = setTimeout(() => {
+        pending.delete(request);
         reject(new Error(failed()));
       }, 30000);
-      pending.set(key, {resolve, reject, timer, ...data});
-      bridge(type, {sourceId:id, ...data});
+      pending.set(request, {resolve, reject, timer, version:book.version, type, ...data});
+      bridge(type, {sourceId:id, version:book.version, request, ...data});
     });
   }
+  function read(start, size) {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(size) || start < 0 ||
+        size < 1 || size > readSize || start + size > book.length) return Promise.reject(new Error(failed()));
+    const key = book.version + ':' + start + ':' + size;
+    if (reads.has(key)) return reads.get(key);
+    const task = request('readSource', {start, length:size});
+    reads.set(key, task);
+    const clear = () => reads.delete(key);
+    task.then(clear, clear);
+    return task;
+  }
+  async function indexRest() {
+    while (!book.ready) await read(book.scanned, Math.min(readSize, book.length - book.scanned));
+    return book;
+  }
+  function send(change) {
+    // Send synchronously, in event order, before an immediate Save/Close can
+    // reach the host. Retain inserts only until the host has accepted them.
+    const message = {sourceId:id, ...change};
+    if (promote) { message.promote = true; promote = false; }
+    writes.set(message.version, message);
+    bridge('editSource', message);
+  }
+  function writeResult(message) {
+    const record = writes.get(message.version);
+    if (!record) return;
+    if (message.error) {
+      record.failed = true;
+      error ||= message.error;
+    } else writes.delete(message.version);
+    if (!writes.size && error) {
+      error = null;
+      onFailure(null);
+    } else if (error) onFailure(error);
+  }
   return {
-    length,
-    read(start, size) {
-      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(size) || start < 0 ||
-          size < 1 || size > readSize || start + size > length) return Promise.reject(new Error(failed()));
-      const key = ++nextRequest;
-      return request(key, 'readSource', {request:key, start, length:size});
+    id, book,
+    get length() { return book.length; },
+    get version() { return book.version; },
+    get error() { return error; },
+    get pendingWrites() { return writes.size; },
+    get canRetry() { return !!error && [...writes.values()].every(message => message.failed); },
+    retry() {
+      if (!this.canRetry) return;
+      for (const message of writes.values()) {
+        delete message.failed;
+        bridge('editSource', message);
+      }
     },
+    read,
+    // The preview's initial sequential scan populates the same line map. Only
+    // read any missing tail if editing starts before the preview has finished.
+    index() {
+      if (book.ready) return Promise.resolve(book);
+      indexTask ||= indexRest().finally(() => { indexTask = null; });
+      return indexTask;
+    },
+    promote() {
+      if (promote && book.ready) send(book.install(book.state(0)));
+    },
+    change(changes, options) {
+      if (closed || error) throw new Error(error || failed());
+      send(book.change(changes, options));
+    },
+    history(direction) {
+      if (closed || error) return;
+      const result = book.history(direction);
+      if (!result) return;
+      send(result.change);
+      return result.cursor;
+    },
+    copy(start, length) { return request('copySource', {start, length}); },
     async snapshot() {
-      // Used only for explicit full-document operations, never for scrolling.
-      const pieces = [];
-      for (let start = 0; start < length;) {
-        const text = await this.read(start, Math.min(readSize, length - start));
+      // Only explicit full-document exports need a contiguous source string.
+      const version = book.version, pieces = [];
+      for (let start = 0; start < book.length;) {
+        const text = await read(start, Math.min(readSize, book.length - start));
+        if (version !== book.version || closed) throw new Error(failed());
         pieces.push(text);
         start += text.length;
       }
       return pieces.join('');
     },
-    open() {
-      // A second layout click during transfer must not launch another load.
-      full ||= request('full', 'openSource', {}).finally(() => { full = null; });
-      return full;
-    },
     receive(message) {
-      if (message.sourceId !== id) return;
-      const key = message.type === 'sourceText' ? 'full' : message.request;
-      const item = pending.get(key);
+      if (closed || message.sourceId !== id) return;
+      if (message.type === 'sourceEdited') { writeResult(message); return; }
+      const item = pending.get(message.request);
       if (!item) return;
-      pending.delete(key);
+      pending.delete(message.request);
       clearTimeout(item.timer);
-      const size = message.text?.length;
-      const valid = key === 'full' ? size === length : size === item.length || size === item.length - 1;
-      if (message.error || typeof message.text !== 'string' || !valid || !size) {
+      if (message.error || item.version !== book.version) {
         item.reject(new Error(message.error || failed()));
-      } else item.resolve(message.text);
+      } else if (item.type === 'copySource' && message.type === 'sourceCopied') {
+        item.resolve();
+      } else {
+        const text = message.text;
+        if (typeof text !== 'string' || !text || (text.length !== item.length && text.length !== item.length - 1)) {
+          item.reject(new Error(failed()));
+          return;
+        }
+        if (item.start === book.scanned && !book.ready) book.scan(text, item.start);
+        item.resolve(text);
+      }
     },
     close() {
       closed = true;
@@ -62,6 +133,8 @@ export function documentSource({id, length}, bridge, failed) {
         item.reject(new Error(failed()));
       }
       pending.clear();
+      writes.clear();
+      reads.clear();
     }
   };
 }

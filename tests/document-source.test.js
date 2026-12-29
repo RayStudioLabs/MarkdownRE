@@ -17,14 +17,15 @@ test('disk ranges respect UTF-16 boundaries and discard replies after reload', a
   reply(1, readSize - 1);
   assert.ok(await full === text);
   await assert.rejects(source.read(0, readSize + 1));
-  const opening = source.open();
-  assert.equal(source.open(), opening);
+  assert.equal(source.book.lines, 2);
+  assert.equal(source.book.offsetAt(1), text.indexOf('\n') + 1);
+  assert.equal(await source.index(), source.book);
+  assert.equal(calls.length, 2, 'the preview scan already built the line index');
   const late = source.read(0, 100);
   source.close();
   await assert.rejects(late, /unavailable/);
-  await assert.rejects(opening, /unavailable/);
-  reply(3, 0, 100);
-  await assert.rejects(source.open());
+  reply(2, 0, 100);
+  await assert.rejects(source.read(0, 1));
 });
 
 test('chunked indexing agrees with a continuous scan even through table and fence boundaries', () => {
