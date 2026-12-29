@@ -3,6 +3,7 @@ import {loadTranslations, resolveLanguage, translate} from './i18n.js';
 import {setupFind} from './find.js';
 import {createPreview, printablePreview} from './preview.js';
 import {isLargeDocument, isLargeText} from './document-size.js';
+import {documentSource} from './document-source.js';
 import {setupOutline} from './outline.js';
 import {themes, normalizeTheme} from './themes.js';
 import {renderIcons} from './icons.js';
@@ -44,13 +45,18 @@ function applyLanguage(value) {
   }
 }
 const initialTheme = normalizeTheme(window.__markdownREInitialTheme);
-const state = {layout:'preview', theme:initialTheme, horizontal:0.5, vertical:0.5, base:'', text:'', length:0, large:false, outlineOpen:false};
+const state = {layout:'preview', theme:initialTheme, horizontal:0.5, vertical:0.5, base:'', text:'', source:null, length:0, large:false, outlineOpen:false};
 let editor = null, editorModule = null, editorPromise = null;
 let changing = false, syncFrame = 0;
 
 // Once Monaco is loaded it owns the live text. Only explicit snapshot
 // requests (save, export, first preview, recovery) need a complete string.
-const getText = () => editor ? editor.getValue() : state.text;
+const getText = () => {
+  if (state.source) throw new Error(t('documentFailed'));
+  return editor ? editor.getValue() : state.text;
+};
+const getSource = () => state.source;
+const snapshot = () => state.source ? state.source.snapshot() : getText();
 function getRange(start, end) {
   if (!editor) return state.text.slice(start, end);
   const model = editor.getModel();
@@ -60,7 +66,7 @@ function getRange(start, end) {
 const outline = setupOutline($('#preview'), $('#outline-list'), $('#outline-empty'), t,
   () => state.outlineOpen && state.layout !== 'editor');
 const preview = createPreview({
-  element:$('#preview'), getText, getRange, getBase:() => state.base,
+  element:$('#preview'), getText, getRange, getSource, getBase:() => state.base,
   onReady(spans, pages) {
     outline.rebuild(pages);
     find.rendered(spans);
@@ -70,7 +76,7 @@ const preview = createPreview({
   onError:error => t('renderFailed') + ': ' + error.message
 });
 const find = setupFind({getEditor:() => editor, getLayout:() => state.layout, translate:t,
-  getPages:() => preview.pages, getText});
+  getPages:() => preview.pages, getText, getSource, isLarge:() => state.large});
 applyLanguage(language);
 
 function updateHistoryButtons() {
@@ -184,9 +190,18 @@ function schedulePreviewSync() {
 }
 $('#preview').addEventListener('load', event => { if (event.target instanceof HTMLImageElement) schedulePreviewSync(); }, true);
 
+async function loadEditorSource() {
+  const source = state.source;
+  if (!source) return;
+  const text = await source.open();
+  if (state.source !== source) return;
+  setSource(text);
+  find.contentChanged();
+  refreshPreview();
+}
 function ensureEditor() {
   if (!editorPromise) {
-    editorPromise = import('./editor.js').then(module => {
+    editorPromise = Promise.all([import('./editor.js'), loadEditorSource()]).then(([module]) => {
       editorModule = module;
       editor = module.createEditor($('#editor'), themes[state.theme], state.text);
       state.text = '';
@@ -232,6 +247,9 @@ function setSize(length, large) {
   if (editor) editorModule.updateEditorSize(editor, large);
 }
 function setSource(text, preserveSelection = false) {
+  state.source?.close();
+  state.source = null;
+  delete $('#preview').dataset.source;
   setSize(text.length, isLargeText(text));
   if (!editor) { state.text = text; return; }
   const selection = preserveSelection && editor.getSelection(), scrollTop = editor.getScrollTop();
@@ -248,7 +266,7 @@ function refreshPreview(edits) {
 
 // Wait for the current unsaved editor contents, images, and math fonts before printing.
 window.preparePDFExport = async (forPrint = false) => {
-  const content = await printablePreview(getText(), state.large, state.base);
+  const content = await printablePreview(await snapshot(), state.large, state.base);
   await Promise.all(Array.from(content.querySelectorAll('img'), image => {
     if (image.complete) return Promise.resolve();
     return new Promise(resolve => {
@@ -371,6 +389,10 @@ splitter.addEventListener('pointermove',event=>{
 splitter.addEventListener('pointerup',()=>bridge('ratios',{horizontal:state.horizontal,vertical:state.vertical}));
 $('#preview').addEventListener('click',event=>{const link=event.target.closest('a');if(link){const href=link.getAttribute('href');if(href && !href.startsWith('#')) {event.preventDefault();bridge('openLink',{href});}}});
 window.receiveNative = (message) => {
+  if (message.type === 'sourceRange' || message.type === 'sourceText') {
+    state.source?.receive(message);
+    return;
+  }
   if(message.type==='tabs') tabs.update(message);
   if(message.type==='tabTarget') tabs.highlight(message.show);
   if(message.type==='find') find.open();
@@ -379,7 +401,13 @@ window.receiveNative = (message) => {
     find.close(false);
     find.contentChanged();
     state.base = message.base || '';
-    setSource(message.text || '');
+    if (message.source) {
+      state.source?.close();
+      state.source = documentSource(message.source, bridge, () => t('documentFailed'));
+      state.text = '';
+      setSize(message.source.length, true);
+      $('#preview').dataset.source = 'disk';
+    } else setSource(message.text || '');
     const wasHidden = state.layout === 'editor';
     applyLayout('preview');
     if (!wasHidden) refreshPreview();
@@ -391,7 +419,7 @@ window.receiveNative = (message) => {
     reloadButton.disabled = !message.hasFile;
     reloadButton.focus({preventScroll:true});
     if (typeof message.text === 'string') {
-      if (getText() !== message.text) {
+      if (state.source || getText() !== message.text) {
         setSource(message.text, true);
         find.contentChanged();
       }
@@ -407,8 +435,11 @@ window.receiveNative = (message) => {
   if(message.type==='language') applyLanguage(message.language);
   if(message.type==='theme') applyTheme(message.theme);
   if(message.type==='layout') applyLayout(message.layout);
-  if (message.type === 'requestContent') bridge('content', {text:getText(), action:message.action});
-  if (message.type === 'requestResync') bridge('changed', {text:getText()});
+  if (message.type === 'requestContent') {
+    if (state.source) state.source.snapshot().then(text => bridge('content', {text, action:message.action})).catch(() => {});
+    else bridge('content', {text:getText(), action:message.action});
+  }
+  if (message.type === 'requestResync' && !state.source) bridge('changed', {text:getText()});
 };
 window.desktopBridge?.onMessage(message => window.receiveNative(message));
 applyTheme(initialTheme); applyLayout('preview'); bridge('ready');

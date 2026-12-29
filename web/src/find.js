@@ -1,4 +1,5 @@
 import {indexPreview, visibleOffsets} from './find-preview.js';
+import {searchDocument} from './long-find.js';
 
 const byId = id => document.getElementById(id);
 
@@ -20,7 +21,7 @@ function replacement(template, match) {
   });
 }
 
-export function setupFind({getEditor, getLayout, translate, getPages, getText}) {
+export function setupFind({getEditor, getLayout, translate, getPages, getText, getSource, isLarge}) {
   const panel = byId('find-panel'), preview = byId('preview'), query = byId('find-query');
   const toggle = byId('toggle-replace'), row = byId('replace-row'), field = byId('replace-value');
   const openButton = byId('open-find'), count = byId('find-count');
@@ -32,7 +33,10 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText}) 
   let hits = [], current = 0, invalid = false;
   let spans = [], domIndex, previewCurrent = false;
   let decoration, fallbackRange, pinnedTop;
-  const active = () => hits[current];
+  let cancelSearch, positions, longPattern, searchFailed;
+  const size = () => positions ? positions.length / 2 : hits.length;
+  const hitAt = i => positions ? {start:positions[2*i], end:positions[2*i+1]} : hits[i];
+  const active = () => current < size() ? hitAt(current) : null;
 
   function clearHighlight() {
     window.CSS?.highlights?.delete('markdownre-find');
@@ -44,11 +48,12 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText}) 
   }
 
   function displayCount() {
-    count.textContent = invalid ? translate('invalidRegex') : query.value ? `${hits.length ? current + 1 : 0} / ${hits.length}` : '';
+    count.textContent = invalid ? translate('invalidRegex') : searchFailed ? '!' : cancelSearch ? '…' :
+      query.value ? `${size() ? current + 1 : 0} / ${size()}` : '';
     count.classList.toggle('invalid', invalid);
     query.setAttribute('aria-invalid', String(invalid));
-    prev.disabled = next.disabled = !hits.length;
-    one.disabled = all.disabled = !hits.length || !canEdit() || row.hidden;
+    prev.disabled = next.disabled = !size();
+    one.disabled = all.disabled = !size() || !canEdit() || row.hidden;
   }
 
   function previewMatch(scroll) {
@@ -118,6 +123,9 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText}) 
 
   function refresh({anchor = active()?.start ?? 0, scroll = false} = {}) {
     if (panel.hidden) return;
+    cancelSearch?.();
+    cancelSearch = positions = longPattern = null;
+    searchFailed = false;
     hits = [];
     invalid = false;
     if (query.value) {
@@ -125,8 +133,25 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText}) 
       let pattern;
       try { pattern = new RegExp(source, pressed(caseButton) ? 'gmu' : 'gimu'); }
       catch { invalid = true; }
-      if (pattern && (canEdit() || (getPages() && previewCurrent))) {
-        // Searching a long document must include pages not mounted in the DOM.
+      if (pattern && isLarge() && (canEdit() || previewCurrent)) {
+        longPattern = pattern;
+        cancelSearch = searchDocument({
+          getText, source:getSource(), pattern, width:pressed(regexButton) ? 0 : query.value.length,
+          finish(matches) {
+            cancelSearch = null;
+            positions = matches;
+            let lo = 0, hi = size();
+            while (lo < hi) {
+              const mid = (lo + hi) >>> 1;
+              if (matches[2 * mid] < anchor) lo = mid + 1;
+              else hi = mid;
+            }
+            current = lo < size() ? lo : 0;
+            show(scroll);
+          },
+          fail() { cancelSearch = null; searchFailed = true; displayCount(); }
+        });
+      } else if (pattern && canEdit()) {
         hits = matchesIn(getText(), pattern);
       } else if (pattern && getLayout() === 'preview' && previewCurrent) {
         domIndex ||= indexPreview(preview);
@@ -139,8 +164,8 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText}) 
   }
 
   function move(direction) {
-    if (!hits.length) return;
-    current = (current + direction + hits.length) % hits.length;
+    if (!size()) return;
+    current = (current + direction + size()) % size();
     show(true);
   }
   function setExpanded(expanded) {
@@ -165,6 +190,8 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText}) 
     query.select();
   }
   function close(restoreFocus = true) {
+    cancelSearch?.();
+    cancelSearch = positions = longPattern = null;
     panel.hidden = true;
     openButton.setAttribute('aria-expanded', 'false');
     clearHighlight();
@@ -180,11 +207,33 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText}) 
   function replace(replaceAll) {
     if (!canEdit() || panel.hidden || row.hidden || !active()) return;
     const editor = getEditor();
-    const edits = (replaceAll ? hits : [active()]).map(hit => ({
-      range:modelRange(hit),
-      text:pressed(regexButton) ? replacement(field.value, hit.match) : field.value,
-      forceMoveMarkers:true
-    }));
+    const source = positions && (pressed(regexButton) || replaceAll) ? getText() : null;
+    function replacementFor(hit) {
+      if (!pressed(regexButton)) return field.value;
+      if (longPattern) {
+        longPattern.lastIndex = hit.start;
+        return replacement(field.value, longPattern.exec(source));
+      }
+      return replacement(field.value, hit.match);
+    }
+    let edits;
+    if (replaceAll && positions) {
+      // A single undoable replacement avoids hundreds of thousands of
+      // concurrent Monaco edit objects and native bridge messages.
+      const parts = [];
+      let from = 0;
+      for (let i = 0; i < size(); i++) {
+        const hit = hitAt(i);
+        parts.push(source.slice(from, hit.start), replacementFor(hit));
+        from = hit.end;
+      }
+      parts.push(source.slice(from));
+      edits = [{range:editor.getModel().getFullModelRange(), text:parts.join(''), forceMoveMarkers:true}];
+    } else {
+      edits = (replaceAll ? hits : [active()]).map(hit => ({
+        range:modelRange(hit), text:replacementFor(hit), forceMoveMarkers:true
+      }));
+    }
     const anchor = active().start + edits[0].text.length + (active().start === active().end ? 1 : 0);
     editor.pushUndoStop();
     editor.executeEdits('find-replace', edits);

@@ -1,6 +1,7 @@
 import PreviewWorker from './preview-worker.js?worker';
 import {PreviewPages, setPreviewHTML} from './preview-pages.js';
 import {syncPreviewScroll} from './scroll-sync.js';
+import {readSize} from './document-source.js';
 
 // One in-flight operation per document bounds the queue. A slow or broken
 // worker can be stopped without blocking the editor or losing the model.
@@ -35,7 +36,7 @@ function renderer() {
   };
 }
 
-export function createPreview({element, getText, getRange, getBase, onReady, onPage, onError}) {
+export function createPreview({element, getText, getRange, getSource, getBase, onReady, onPage, onError}) {
   let worker, pages, timer, version = 0;
   let job, running = false, indexed = false, changes = null;
   function stop() {
@@ -50,12 +51,33 @@ export function createPreview({element, getText, getRange, getBase, onReady, onP
     element.replaceChildren();
   }
 
+  async function run(data) {
+    const source = getSource();
+    if (data.type === 'document' && source) {
+      let start = 0, result;
+      while (start < source.length && data.id === version) {
+        const text = await source.read(start, Math.min(readSize, source.length - start));
+        if (data.id !== version) break;
+        result = await worker.run({type:'chunk', id:data.id, text, first:!start, last:start + text.length === source.length});
+        if (result.type === 'first' && data.id === version && !pages) setPreviewHTML(element, result, getBase());
+        start += text.length;
+      }
+      return result;
+    }
+    if (data.type === 'page' && (source || !indexed)) {
+      const page = data.page = pages.pages[data.number];
+      data.raw = source ? await source.read(page.from, page.to - page.from) : getRange(page.from, page.to);
+      if (data.id !== version) return;
+    }
+    return worker.run(data);
+  }
+
   async function execute(data) {
     running = true;
     try {
       worker ||= renderer();
-      const result = await worker.run(data);
-      if (result.id !== version) return;
+      const result = await run(data);
+      if (data.id !== version) return;
       if (result.type === 'resync') {
         changes = null;
         job = {id:version, large:true};
@@ -75,16 +97,16 @@ export function createPreview({element, getText, getRange, getBase, onReady, onP
         onReady(result.spans, null);
       }
     } catch (error) {
-      if (data.id !== version) return;
       worker?.close();
       worker = null;
       indexed = false;
       changes = null;
+      if (data.id !== version) return;
       if (data.type === 'page') {
         // An exceptional fragment must not prevent viewing the rest of the
         // file. Only textContent is used for this fallback.
         const page = pages.pages[data.number];
-        const plain = getRange(page.from, page.to);
+        const plain = data.raw ?? (getSource() ? onError(error) : getRange(page.from, page.to));
         pages.loaded(data.number, {plain, spans:[{start:0, visible:0, length:plain.length}], offset:0}, getBase());
       } else {
         pages?.dispose();
@@ -103,19 +125,16 @@ export function createPreview({element, getText, getRange, getBase, onReady, onP
   }
   function requestPage(number) {
     if (job || running) return;
-    if (!indexed) {
-      job = {id:version, large:true};
-      dispatch();
-    } else {
-      execute({type:'page', id:version, number});
-    }
+    execute({type:'page', id:version, number});
   }
   function dispatch() {
     timer = null;
     if (!job || running) return;
     const data = {type:'document', ...job};
-    if (data.large && indexed && changes) data.changes = changes;
-    else data.text = getText();
+    if (!getSource()) {
+      if (data.large && indexed && changes) data.changes = changes;
+      else data.text = getText();
+    }
     changes = data.large ? [] : null;
     indexed = data.large;
     job = null;

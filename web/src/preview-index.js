@@ -36,7 +36,7 @@ export function createPageIndex() {
     flush(end, last, {literal:true, bodyFrom:Math.max(fence.body, start), bodyTo:closing});
     fence.split = true;
   }
-  function push(raw) {
+  function push(raw, continued = false, more = false) {
     const end = offset + raw.length;
     const value = raw.endsWith('\n') ? raw.slice(0, -1) : raw;
     const blank = !value.trim();
@@ -45,7 +45,7 @@ export function createPageIndex() {
     const closes = fence && /^ {0,3}(`+|~+|\$+)[ \t]*$/.exec(value)?.[1]?.startsWith(fence.marker);
 
     if (fence && tight) splitFence(offset, line - 1);
-    if (raw.length > maxPageChars) {
+    if (continued || more || raw.length > maxPageChars) {
       // An individual line can be megabytes long. Never send it through a
       // grammar, highlighter or giant DOM text node, even inside a fence.
       flush(offset, line - 1);
@@ -97,29 +97,51 @@ export function createPageIndex() {
         if (enough && blank) flush(end, line);
       }
     }
-    previous = fence || raw.length > maxPageChars ? '' : value;
+    previous = fence || continued || more || raw.length > maxPageChars ? '' : value;
     previousStart = offset;
     offset = end;
-    line++;
+    if (more) first = line;
+    else line++;
   }
   function finish() {
     if (fence?.split) splitFence(offset, line - 1);
     else flush(offset, line - 1);
     return {pages, headings, definitions, length:offset};
   }
-  return {push, finish};
+  return {push, finish, pages, definitions};
+}
+
+// Native reads can split lines anywhere. Retain at most one short incomplete
+// line, even for a file with no line breaks at all.
+export function streamIndex() {
+  const index = createPageIndex();
+  let carry = '', continued = false;
+  function append(chunk, final = false) {
+    const text = carry + chunk;
+    let from = 0;
+    while (from < text.length) {
+      const lf = text.indexOf('\n', from);
+      if (lf < 0 && !final) {
+        if (text.length - from > maxPageChars) {
+          index.push(text.slice(from), continued, true);
+          continued = true;
+          from = text.length;
+        }
+        break;
+      }
+      const to = lf < 0 ? text.length : lf + 1;
+      index.push(text.slice(from, to), continued);
+      continued = false;
+      from = to;
+    }
+    carry = text.slice(from);
+    if (final) return index.finish();
+  }
+  return {append, index};
 }
 
 export function indexMarkdown(text) {
-  const index = createPageIndex();
-  let from = 0;
-  while (from < text.length) {
-    const lf = text.indexOf('\n', from);
-    const to = lf < 0 ? text.length : lf + 1;
-    index.push(text.slice(from, to));
-    from = to;
-  }
-  return index.finish();
+  return streamIndex().append(text, true);
 }
 
 export function pageInput(page, raw, definitions) {
