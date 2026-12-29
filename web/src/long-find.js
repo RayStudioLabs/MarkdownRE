@@ -3,12 +3,15 @@ import {readSize} from './document-source.js';
 
 // Keep offsets, not a RegExp match object (with its input) per occurrence.
 export function runFind({getText, source, width, pattern, replacement, finish, fail}) {
+  const length = source?.length, version = source?.version;
+  const stale = () => source && (source.version !== version || source.length !== length);
   let worker, start = 0, cancelled = false;
   const timer = setTimeout(() => {
     try {
       worker = new FindWorker();
       worker.onmessage = ({data}) => {
         if (cancelled) return;
+        if (stale()) { failed(); return; }
         if (data.more) read();
         else {
           cancel();
@@ -32,10 +35,12 @@ export function runFind({getText, source, width, pattern, replacement, finish, f
   }
   async function read() {
     try {
-      const text = source ? await source.read(start, Math.min(readSize, source.length - start)) : getText();
+      if (stale()) { failed(); return; }
+      const text = !source ? getText() : length ? await source.read(start, Math.min(readSize, length - start)) : '';
       if (cancelled) return;
       const end = start + text.length;
-      worker.postMessage({pattern, width, start, text, replacement, last:!source || end === source.length});
+      if (stale() || (source && (end > length || (!text.length && start < length)))) { failed(); return; }
+      worker.postMessage({pattern, width, start, text, replacement, last:!source || end === length});
       start = end;
     } catch { failed(); }
   }
