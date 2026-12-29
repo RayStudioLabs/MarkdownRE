@@ -89,3 +89,113 @@ try Data("reload".utf8).write(to: input)
 guard case .text("reload", _, _) = try DocumentSource.read(input) else { fatalError("Expected normal reload") }
 try check(cached.read(start: limit - 1, length: 2) == "🚀")
 try check(!FileManager.default.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix("markdownre.") })
+
+// Model the bridge's wire format. Positions count UTF-16 code units, while
+// reference strings below are assembled independently of the piece table.
+func change(_ cache: DocumentCache, _ append: String, _ pieces: [Int], _ length: Int) -> [String: Any] {
+    ["type":"editSource", "sourceId":cache.id, "version":cache.version + 1, "tail":cache.tail,
+     "length":length, "pieces":pieces, "append":append]
+}
+
+for (encoding, mark) in formats {
+    for newline in ["\n", "\r\n", "\r"] {
+        func encoded(_ text: String) -> Data {
+            mark + text.replacingOccurrences(of: "\n", with: newline).data(using: encoding)!
+        }
+        let original = "A📝B\n"
+        try encoded(original).write(to: input)
+        let cache = try DocumentCache(input)
+        let previous = cache.snapshot
+        let edit = [0,1, 5,4, 1,4]
+        let result = "A🙂\nC📝B\n"
+        try cache.edit(change(cache, "🙂\nC", edit, result.utf16.count))
+        try check(cache.version == 1 && cache.isEdited && cache.tail == 9 && cache.length == 9)
+        try check(cache.metadata["pieces"] as? [Int] == edit)
+        try check(cache.metadata["version"] as? Int == 1 && cache.metadata["tail"] as? Int == 9)
+        try check(cache.materialize() == result && cache.savedText() == original)
+        try check(previous.read(start: 0, length: 5) == original)
+        try check(cache.read(start: 0, length: 2) == "A")
+        try check(cache.snapshot.selection(start: 1, length: 6) == "🙂\nC📝")
+        rejected { _ = try cache.snapshot.selection(start: 2, length: 3) }
+        rejected { _ = try cache.snapshot.selection(start: 0, length: 2) }
+        rejected { _ = try cache.snapshot.selection(start: Int.max, length: 3) }
+        rejected { _ = try cache.snapshot.selection(start: 1, length: Int.max) }
+        // An unsuccessful save must not mark edits as saved.
+        rejected { try cache.save(to: input, replacing: nil) }
+        try check(cache.isEdited && cache.savedText() == original && Data(contentsOf: input) == encoded(original))
+        try cache.save(to: input, replacing: cache.revision)
+        try check(!cache.isEdited && cache.savedText() == result && Data(contentsOf: input) == encoded(result))
+        try cache.edit(change(cache, "", [0,5], 5))
+        try check(cache.isEdited && cache.materialize() == original)
+        try cache.edit(change(cache, "", [0,1, 5,2, 7,2, 1,4], 9))
+        try check(!cache.isEdited && cache.materialize() == result && cache.version == 3)
+        try cache.edit(change(cache, "", [], 0))
+        try check(cache.isEdited && cache.read(start: 0, length: 0) == "")
+        try cache.save(to: copy, replacing: DocumentRevision(copy))
+        try check(!cache.isEdited && Data(contentsOf: copy) == mark)
+    }
+}
+
+let format = DocumentDecoder(header: Data())
+let draft = try DocumentCache(promoting:"A😀B", savedText:"earlier", id:"first-paste", format:format, revision:nil)
+try check(draft.isEdited && draft.savedText() == "earlier" && draft.materialize() == "A😀B")
+let base = change(draft, "😀", [0,6], 6)
+let invalid: [[String: Any]] = [
+    ["sourceId":"another-tab"], ["version":2], ["version":true], ["version":0], ["tail":3],
+    ["length":7], ["length":false], ["append":"\r\n"], ["append":NSNull()],
+    ["append":NSString(characters:[0x41,0xd800], length:2)],
+    ["append":NSString(characters:[0xdc00,0x41], length:2)],
+    ["append":String(repeating:"a", count:limit) + "\r"],
+    ["pieces":[0,1,2]], ["pieces":[Int.max,1]], ["pieces":[0,Int.max]],
+    ["pieces":[0,6,0,0]], ["pieces":[-1,6]], ["pieces":[true,6]], ["pieces":[0.5,6]],
+    ["pieces":[0,2], "length":2], ["pieces":[2,1], "length":1], // old surrogate
+    ["pieces":[0,5], "length":5], ["pieces":[5,1], "length":1]  // new surrogate
+]
+for wrong in invalid {
+    rejected { try draft.edit(base.merging(wrong) { _, override in override }) }
+    try check(draft.version == 0 && draft.tail == 4 && draft.materialize() == "A😀B")
+}
+// Reject a piece in the unpublished tail left by the multi-page failed append.
+rejected { try draft.edit(change(draft, "", [4,1], 1)) }
+try draft.edit(base)
+rejected { try draft.edit(base) }
+try check(draft.isEdited && draft.tail == 6 && draft.materialize() == "A😀B😀")
+try draft.edit(change(draft, "", [0,4], 4))
+try check(draft.isEdited && draft.savedText() == "earlier")
+try draft.save(to: copy, replacing: DocumentRevision(copy))
+try check(!draft.isEdited && draft.savedText() == "A😀B")
+
+// Promote an empty document, immediately save a 100k-line paste, then undo
+// and redo using only existing offsets. The rocket crosses a write boundary.
+let paste = try DocumentCache(promoting:"", savedText:nil, id:"large-paste", format:format, revision:nil)
+let units = large.utf16.count
+try paste.edit(change(paste, large, [0,units], units))
+try check(paste.isEdited && paste.snapshot.selection(start: 0, length: units) == large)
+try check(paste.snapshot.selection(start: limit - 4, length: 7) == "aaa🚀中文")
+try paste.save(to: copy, replacing: DocumentRevision(copy))
+try check(!paste.isEdited && Data(contentsOf: copy) == largeData)
+try paste.edit(change(paste, "", [], 0))
+try check(paste.isEdited && paste.length == 0 && paste.tail == units)
+try paste.edit(change(paste, "", [0,units], units))
+try check(!paste.isEdited && paste.version == 3)
+let inserted = "尾\n"
+let middle = limit + 1
+try paste.edit(change(paste, inserted, [0,middle, units,2, middle,units-middle], units+2))
+let expected = String(repeating: "a", count: limit-1) + "🚀尾\n" + String(repeating: "中文😀\n", count:100000)
+try check(paste.read(start: middle - 2, length: 8) == "🚀尾\n中文😀")
+try paste.save(to: copy, replacing: DocumentRevision(copy))
+try check(!paste.isEdited && Data(contentsOf: copy) == Data(expected.utf8))
+
+// The input chunk ends between CR and LF. The edited output's first page
+// would end between the two halves of the rocket's surrogate pair.
+let prefix = String(repeating:"x", count:limit - 1)
+func bigEndian(_ raw: String) -> Data {
+    Data([0xfe,0xff]) + raw.data(using:.utf16BigEndian)!
+}
+try bigEndian(prefix + "\r\n😀").write(to: input)
+let split = try DocumentCache(input, blockSize:(limit + 1) * 2)
+try split.edit(change(split, "🚀\n", [0,limit-1, split.tail,3, limit-1,3], split.length + 3))
+try check(split.snapshot.selection(start:limit-1, length:6) == "🚀\n\n😀")
+try split.save(to: input, replacing: split.revision)
+try check(Data(contentsOf: input) == bigEndian(prefix + "🚀\r\n\r\n😀"))
+try check(!fm.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix("markdownre.") })

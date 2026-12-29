@@ -117,16 +117,111 @@ enum DocumentSource {
     }
 }
 
-// A per-document, unlinked snapshot. Its UTF-16LE offsets match the editor
-// even if another program replaces or truncates the original file.
+// All physical offsets are UTF-16 units in an anonymous append-only file.
+// A read captures one immutable piece table before leaving the main queue.
+// Later edits append bytes and publish a new table without invalidating it.
 final class DocumentCache {
     static let minimumBytes = 1024 * 1024
     static let maxRange = 262144
-    let id = UUID().uuidString
-    let length: Int
+    private static let maxInteger = 9_007_199_254_740_991 // Number.MAX_SAFE_INTEGER
+    let id: String
     let format: DocumentDecoder
-    let revision: DocumentRevision
-    private let file: FileHandle
+    let revision: DocumentRevision?
+    private(set) var version = 0
+    private(set) var tail: Int
+    private(set) var snapshot: Snapshot
+    private var saved: Snapshot
+    var length: Int { snapshot.length }
+    var isEdited: Bool { snapshot.file !== saved.file || snapshot.pieces != saved.pieces }
+    var metadata: [String: Any] {
+        var result: [String: Any] = ["id":id, "length":length]
+        if version != 0 {
+            result["version"] = version
+            result["tail"] = tail
+            result["pieces"] = snapshot.pieces.flatMap { [$0.start, $0.count] }
+        }
+        return result
+    }
+
+    fileprivate struct Piece: Equatable {
+        let start: Int, logical: Int
+        var count: Int
+    }
+
+    struct Snapshot {
+        fileprivate let file: FileHandle
+        fileprivate let pieces: [Piece]
+        let length: Int
+
+        fileprivate init(file: FileHandle, length: Int, pieces: [Piece]? = nil) {
+            self.file = file
+            self.length = length
+            self.pieces = pieces ?? (length == 0 ? [] : [Piece(start:0, logical:0, count:length)])
+        }
+
+        func read(start: Int, length count: Int) throws -> String {
+            guard start >= 0, start <= length, count >= 0, count <= DocumentCache.maxRange, count <= length - start else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            if start == length { return "" }
+            var lo = 0, hi = pieces.count
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2
+                if pieces[mid].logical <= start { lo = mid } else { hi = mid }
+            }
+            // Probe the first unit even for an empty request at a non-EOF position.
+            let units = max(1, count)
+            var data = Data(count: units * 2)
+            try data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                var copied = 0
+                while copied < units {
+                    let piece = pieces[lo]
+                    let skip = start + copied - piece.logical
+                    let amount = min(units - copied, piece.count - skip)
+                    try DocumentCache.readExactly(file, into: bytes.baseAddress! + copied * 2,
+                                                  bytes: amount * 2, offset: (piece.start + skip) * 2)
+                    copied += amount
+                    lo += 1
+                }
+            }
+            guard !(0xdc...0xdf).contains(data[1]) else { throw CocoaError(.fileReadCorruptFile) }
+            if count == 0 { return "" }
+            if (0xd8...0xdb).contains(data[data.count - 1]) { data.removeLast(2) }
+            guard let text = String(data: data, encoding: .utf16LittleEndian) else { throw CocoaError(.fileReadCorruptFile) }
+            return text
+        }
+
+        fileprivate func forEachPage(in range: Range<Int>, _ operation: (String) throws -> Void) throws {
+            var start = range.lowerBound
+            while start < range.upperBound {
+                try autoreleasepool {
+                    let page = try read(start: start, length: min(DocumentCache.maxRange, range.upperBound - start))
+                    guard !page.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+                    try operation(page)
+                    start += page.utf16.count
+                }
+            }
+        }
+
+        func selection(start: Int, length count: Int) throws -> String {
+            guard start >= 0, start <= length, count >= 0, count <= length - start else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            var result = ""
+            try forEachPage(in: start..<(start + count)) { result.append($0) }
+            return result
+        }
+    }
+
+    private static func readExactly(_ file: FileHandle, into bytes: UnsafeMutableRawPointer, bytes count: Int, offset: Int) throws {
+        var copied = 0
+        while copied < count {
+            let n = pread(file.fileDescriptor, bytes + copied, count - copied, off_t(offset + copied))
+            if n == -1 && errno == EINTR { continue }
+            guard n > 0 else { throw CocoaError(.fileReadUnknown) }
+            copied += n
+        }
+    }
 
     static func eligible(_ url: URL) -> Bool {
         // URL resource values can retain a stale size after an external rewrite.
@@ -180,58 +275,125 @@ final class DocumentCache {
         guard original.size == consumed, original == DocumentRevision(url) else {
             throw CocoaError(.fileReadUnknown)
         }
-        file = storage
-        length = units
+        id = UUID().uuidString
+        tail = units
+        snapshot = Snapshot(file: storage, length: units)
+        saved = snapshot
         format = decoder
         revision = original
     }
 
-    func read(start: Int, length count: Int) throws -> String {
-        guard start >= 0, count >= 0, count <= Self.maxRange, count <= length - start else {
+    // Preserve the pre-paste document for undo. If it already contained
+    // changes, its saved baseline cannot share the new draft's offsets.
+    init(promoting text: String, savedText: String?, id: String, format: DocumentDecoder, revision: DocumentRevision?) throws {
+        func store(_ value: NSString) throws -> Snapshot {
+            let file = try Self.scratchFile()
+            try Self.append(value, to: file, at: 0)
+            return Snapshot(file: file, length: value.length)
+        }
+        self.id = id
+        self.format = format
+        self.revision = revision
+        snapshot = try store(text as NSString)
+        tail = snapshot.length
+        if let savedText = savedText { saved = try store(savedText as NSString) }
+        else { saved = snapshot }
+    }
+
+    // WKScriptMessage strings arrive as NSString. Copy at most one UTF-16
+    // page at a time, including for very large paste and replace operations.
+    private static func append(_ text: NSString, to file: FileHandle, at start: Int) throws {
+        guard text.length > 0 else { return }
+        var buffer = [UInt16](repeating: 0, count: min(maxRange, text.length))
+        var offset = 0, high = false
+        while offset < text.length {
+            let units = min(buffer.count, text.length - offset)
+            text.getCharacters(&buffer, range: NSRange(location: offset, length: units))
+            for i in 0..<units {
+                let unit = buffer[i]
+                guard unit != 13, (0xdc00...0xdfff).contains(unit) == high else { throw DocumentDecoder.Failure.invalidEncoding }
+                high = (0xd800...0xdbff).contains(unit)
+            }
+            // macOS targets are little-endian. Positional writes also allow
+            // a failed append to be retried at the last published tail.
+            try buffer.withUnsafeBytes { bytes in
+                var written = 0
+                while written < units * 2 {
+                    let n = pwrite(file.fileDescriptor, bytes.baseAddress! + written, units * 2 - written,
+                                   off_t((start + offset) * 2 + written))
+                    if n == -1 && errno == EINTR { continue }
+                    guard n > 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                    written += n
+                }
+            }
+            offset += units
+        }
+        if high { throw DocumentDecoder.Failure.invalidEncoding }
+    }
+
+    static func integer(_ value: Any?) -> Int? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              let unit = n as? Int, unit >= 0, unit <= maxInteger else { return nil }
+        return unit
+    }
+
+    func edit(_ message: [String: Any]) throws {
+        guard message["sourceId"] as? String == id, Self.integer(message["version"]) == version + 1,
+              Self.integer(message["tail"]) == tail, let length = Self.integer(message["length"]),
+              let text = message["append"] as? NSString, text.length <= Self.maxInteger - tail,
+              let ranges = message["pieces"] as? [NSNumber], ranges.count.isMultiple(of: 2) else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        if start == length { return "" }
-        // Probe the first unit even for an empty request at a non-EOF position.
-        var data = Data(count: 2 * max(1, count))
-        try data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
-            var offset = 0
-            while offset < bytes.count {
-                let n = pread(file.fileDescriptor, bytes.baseAddress! + offset, bytes.count - offset, off_t(2 * start + offset))
-                if n == -1 && errno == EINTR { continue }
-                guard n > 0 else { throw CocoaError(.fileReadUnknown) }
-                offset += n
-            }
+        let end = tail + text.length
+        var pieces: [Piece] = []
+        var total = 0
+        // Existing boundaries have already passed validation. Only a cut at
+        // a new position requires a one-byte probe into the UTF-16LE file.
+        var boundaries: Set<Int> = [0, tail, end]
+        for piece in snapshot.pieces {
+            boundaries.insert(piece.start)
+            boundaries.insert(piece.start + piece.count)
         }
-        guard !(0xdc...0xdf).contains(data[1]) else { throw CocoaError(.fileReadCorruptFile) }
-        if count == 0 { return "" }
-        if (0xd8...0xdb).contains(data[data.count - 1]) { data.removeLast(2) }
-        guard let text = String(data: data, encoding: .utf16LittleEndian) else { throw CocoaError(.fileReadCorruptFile) }
-        return text
-    }
-
-    private func forEachPage(_ operation: (String) throws -> Void) throws {
-        var start = 0
-        while start < length {
-            try autoreleasepool {
-                let page = try read(start: start, length: min(Self.maxRange, length - start))
-                guard !page.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-                try operation(page)
-                start += page.utf16.count
-            }
+        let file = snapshot.file
+        func checkBoundary(_ position: Int) throws {
+            guard boundaries.insert(position).inserted else { return }
+            var highByte: UInt8 = 0
+            try Self.readExactly(file, into: &highByte, bytes: 1, offset: position * 2 + 1)
+            if (0xdc...0xdf).contains(highByte) { throw CocoaError(.fileReadCorruptFile) }
         }
+        do {
+            try Self.append(text, to: file, at: tail)
+            for i in stride(from: 0, to: ranges.count, by: 2) {
+                guard let start = Self.integer(ranges[i]), let count = Self.integer(ranges[i + 1]),
+                      count > 0, count <= end - start, count <= length - total else { throw CocoaError(.fileReadCorruptFile) }
+                try checkBoundary(start)
+                try checkBoundary(start + count)
+                if let last = pieces.last, last.start + last.count == start {
+                    pieces[pieces.count - 1].count += count
+                } else {
+                    pieces.append(Piece(start: start, logical: total, count: count))
+                }
+                total += count
+            }
+            guard total == length else { throw CocoaError(.fileReadCorruptFile) }
+        } catch {
+            if end != tail { _ = ftruncate(file.fileDescriptor, off_t(tail * 2)) }
+            throw error
+        }
+        snapshot = Snapshot(file: file, length: length, pieces: pieces)
+        tail = end
+        version += 1
     }
 
-    func materialize() throws -> String {
-        var result = ""
-        result.reserveCapacity(length)
-        try forEachPage { result.append($0) }
-        return result
-    }
+    func read(start: Int, length: Int) throws -> String { try snapshot.read(start: start, length: length) }
+    func materialize() throws -> String { try snapshot.selection(start: 0, length: length) }
+    func savedText() throws -> String { try saved.selection(start: 0, length: saved.length) }
 
-    // Save or Save As from preview without retaining the full file. Prepare
-    // the new contents on the destination volume before atomic replacement.
+    // Stream the logical document to the destination volume, then atomically
+    // replace the original. Advance the saved baseline only on success.
     func save(to destination: URL, replacing original: DocumentRevision?) throws {
         let fm = FileManager.default
+        let current = snapshot
         guard original == DocumentRevision(destination) else { throw CocoaError(.fileWriteFileExists) }
         let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destination, create: true)
         defer { try? fm.removeItem(at: staging) }
@@ -242,7 +404,7 @@ final class DocumentCache {
         let handle = try FileHandle(forWritingTo: temporary)
         do {
             try handle.write(contentsOf: format.byteOrderMark)
-            try forEachPage { page in
+            try current.forEachPage(in: 0..<current.length) { page in
                 let output = format.newline == "\n" ? page : page.replacingOccurrences(of: "\n", with: format.newline)
                 guard let data = output.data(using: format.encoding) else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
                 try handle.write(contentsOf: data)
@@ -260,5 +422,6 @@ final class DocumentCache {
             // moveItem also refuses to clobber a destination created during the write.
             try fm.moveItem(at: temporary, to: destination)
         }
+        saved = current
     }
 }
