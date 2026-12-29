@@ -1,0 +1,111 @@
+// Off-screen WKWebView test. Deliver a paste directly to Monaco's input without
+// reading or modifying NSPasteboard. No window is ordered on screen.
+NSApplication.shared.setActivationPolicy(.prohibited)
+let server = try ResourceServer(resources: URL(fileURLWithPath: CommandLine.arguments[1]))
+let file = URL(fileURLWithPath: CommandLine.arguments[2])
+let bom = Data([0xef, 0xbb, 0xbf])
+try bom.write(to: file)
+let section = String(repeating: "正文 **Markdown** 🍵\n\n", count: 24_998)
+let source = "# First\n\n" + section + "## Middle\n\n" + section + "## Last\n\nEnd\nFinal"
+let edited = source + " ✅"
+precondition(source.utf8.filter { $0 == 10 }.count == 99_999)
+
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data(("FAIL: " + message + "\n").utf8))
+    exit(1)
+}
+
+func waitFor(_ label: String, _ check: () -> Bool) {
+    let deadline = Date(timeIntervalSinceNow: 15)
+    while !check() {
+        if Date() > deadline { fail("Timed out waiting for " + label) }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    }
+}
+
+func evaluate(_ doc: DocumentWindow, _ script: String, text: String = "") -> Bool {
+    var answer: Bool?
+    doc.web.callAsyncJavaScript(script, arguments: ["text": text], in: nil, in: .page) { result in
+        switch result {
+        case .success(let value): answer = value as? Bool ?? false
+        case .failure(let error): fail(String(describing:error as NSError))
+        }
+    }
+    waitFor("a response from WebKit") { answer != nil }
+    return answer == true
+}
+
+func pasteAndSave(_ doc: DocumentWindow, _ addition: String, expected: String) throws {
+    let start = Date()
+    guard evaluate(doc, """
+        const input = document.querySelector('.monaco-editor textarea');
+        input.focus();
+        const data = new DataTransfer();
+        data.setData('text/plain', text);
+        input.dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true}));
+        document.querySelector('#save-file').click();
+        return true;
+        """, text: addition) else { fail("Paste and save did not run") }
+    waitFor("native save") { doc.savedText == expected && !doc.window.isDocumentEdited }
+    let milliseconds = Int(-start.timeIntervalSinceNow * 1000)
+    guard try Data(contentsOf:file) == bom + Data(expected.utf8) else { fail("Saved bytes differ") }
+    guard evaluate(doc, """
+        const preview = document.querySelector('#preview');
+        return !preview.childElementCount && !preview.hasAttribute('aria-busy');
+        """) else {
+        fail("Hidden preview rendered in editor-only mode")
+    }
+    print("WKWebView paste + immediate save, \(addition.utf16.count) UTF-16 units, \(milliseconds) ms")
+}
+
+func checkHeading(_ doc: DocumentWindow, _ heading: String) {
+    waitFor("virtual preview at " + heading) {
+        evaluate(doc, """
+            const preview = document.querySelector('#preview.paged');
+            if (!preview) return false;
+            const target = [...preview.querySelectorAll('h1, h2')].find(node => node.textContent === text);
+            if (!target) return false;
+            const view = preview.getBoundingClientRect(), box = target.getBoundingClientRect();
+            return box.top >= view.top - 1 && box.bottom <= view.bottom + 1 &&
+                !!target.closest('.preview-page') && preview.querySelectorAll('.preview-page').length <= 10 &&
+                preview.querySelectorAll('*').length < 3000;
+            """, text: heading)
+    }
+}
+
+let doc = try DocumentWindow(server: server, url: file)
+waitFor("document startup") { doc.ready && doc.loadingView.isHidden }
+doc.send(["type":"layout", "layout":"editor"])
+waitFor("Monaco") { evaluate(doc, "return !!document.querySelector('.monaco-editor textarea')") }
+try pasteAndSave(doc, source, expected: source)
+try pasteAndSave(doc, " ✅", expected: edited)
+for (command, expected) in [("undo", source), ("undo", ""), ("redo", source), ("redo", edited)] {
+    doc.send(["type":"edit", "command":command])
+    waitFor(command) { doc.text == expected && doc.window.isDocumentEdited == (expected != edited) }
+}
+doc.send(["type":"layout", "layout":"preview"])
+checkHeading(doc, "First")
+doc.window.performClose(nil)
+
+let reopened = try DocumentWindow(server: server, url: file)
+waitFor("document reopen") { reopened.ready && reopened.loadingView.isHidden }
+guard reopened.text == edited else { fail("Incomplete content on reopen") }
+checkHeading(reopened, "First")
+guard evaluate(reopened, """
+    document.querySelector('#outline-toggle').click();
+    const entry = [...document.querySelectorAll('.outline-entry')].find(e => e.textContent === 'Middle');
+    entry?.click();
+    return !!entry;
+    """) else { fail("Middle heading missing from outline") }
+checkHeading(reopened, "Middle")
+guard evaluate(reopened, """
+    const pane = document.querySelector('#preview');
+    pane.scrollTop = pane.scrollHeight;
+    return true;
+    """) else { fail("Could not scroll the preview") }
+checkHeading(reopened, "Last")
+guard evaluate(reopened, "return document.querySelector('#preview').textContent.includes('Final ✅')") else {
+    fail("Last edit missing from preview")
+}
+reopened.window.performClose(nil)
+print("PASS WKWebView 100,000 lines, undo/redo, byte-exact saves, reopen, bounded preview and navigation")
