@@ -144,6 +144,34 @@ waitFor("editing the disk snapshot") {
 }
 guard reopened.text == refreshed else { fail("Incomplete content on reopen") }
 try pasteAndSave(reopened, "📝 ", expected: "📝 " + refreshed)
+guard evaluate(reopened, """
+    document.querySelector('#open-find').click();
+    const query = document.querySelector('#find-query');
+    query.value = 'Middle';
+    query.dispatchEvent(new Event('input'));
+    return true;
+    """) else { fail("Cannot start cross-window edit") }
+waitFor("middle editing window") {
+    evaluate(reopened, """
+        const editor = document.querySelector('#editor[data-source=disk]:not([aria-busy])');
+        return editor && +editor.dataset.firstLine > 49000 && +editor.dataset.firstLine < 50000 &&
+            +editor.dataset.modelUnits <= 131072 && document.querySelector('#find-count').textContent === '1 / 1';
+        """)
+}
+guard evaluate(reopened, "document.querySelector('#find-close').click(); return true") else { fail("Cannot select the match") }
+let middleEdited = "📝 " + refreshed.replacingOccurrences(of: "Middle", with: "中间修改")
+try pasteAndSave(reopened, "中间修改", expected: middleEdited)
+reopened.send(["type":"edit", "command":"selectAll"])
+try pasteAndSave(reopened, "替换整篇", expected: "替换整篇")
+reopened.send(["type":"edit", "command":"undo"])
+waitFor("native select-all undo") {
+    reopened.source?.length == middleEdited.utf16.count && reopened.isEdited &&
+        evaluate(reopened,"return !!document.querySelector('#editor[data-source=disk]:not([aria-busy])')")
+}
+reopened.requestSave()
+waitFor("native save after undo") { !reopened.isEdited }
+guard try Data(contentsOf:file) == bom + Data(middleEdited.utf8) else { fail("Incomplete cross-page undo") }
+print("PASS native paged find selection, middle edit, select-all replacement and undo")
 reopened.window.performClose(nil)
 waitFor("window close") { !reopened.ready && reopened.source == nil }
 

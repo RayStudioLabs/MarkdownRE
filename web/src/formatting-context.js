@@ -7,11 +7,11 @@ const neighbors = 6;
 function continuing(row) { return row?.closed ? null : row; }
 function blockOf(row) { return row?.closed || row; }
 
-function scanText(text) {
+function scanText(text, initial = null) {
   const rows = [];
   for (let from = 0; ; ) {
     const end = text.indexOf('\n', from);
-    rows.push(scanFence(text.slice(from, end < 0 ? text.length : end), continuing(rows.at(-1))));
+    rows.push(scanFence(text.slice(from, end < 0 ? text.length : end), rows.length ? continuing(rows.at(-1)) : initial));
     if (end < 0) return rows;
     from = end + 1;
   }
@@ -24,12 +24,12 @@ function modelLine(model, number) {
   return model.getValueInRange({startLineNumber:number, startColumn:1, endLineNumber:number, endColumn:257});
 }
 
-function updateRows(rows, model, changes) {
+function updateRows(rows, model, changes, initial) {
   if (!changes.length) return rows;
   // Monaco sends non-overlapping changes in descending order. Whole-file
   // replacements and pastes into an empty document already carry all the text.
   if (changes.length === 1 && changes[0].rangeOffset === 0 && changes[0].text.length === model.getValueLength()) {
-    return scanText(changes[0].text);
+    return scanText(changes[0].text, initial);
   }
   const start = changes.at(-1).range.startLineNumber - 1;
   const oldEnd = changes[0].range.endLineNumber;
@@ -50,7 +50,7 @@ function updateRows(rows, model, changes) {
       newline = inserted.indexOf('\n', from);
       line = inserted.slice(from, newline);
     } else line = modelLine(model, i + 1);
-    rows[i] = scanFence(line, continuing(rows[i - 1]));
+    rows[i] = scanFence(line, i ? continuing(rows[i - 1]) : initial);
   }
   // Keep the suffix intact unless a changed delimiter affects its state.
   let incoming = continuing(rows[end - 1]);
@@ -72,14 +72,14 @@ function updateRows(rows, model, changes) {
 
 // Expand to complete surrounding blocks when possible. Never remove a
 // delimiter of a block cut in half by the excerpt boundary.
-function bounds(model, rows, first, last) {
+function bounds(model, rows, first, last, partialStart, partialEnd) {
   const start = line => model.getOffsetAt({lineNumber:line, column:1});
   const end = line => start(line) + model.getLineLength(line);
   if (last - first >= maxLines || end(last) - start(first) > maxChars) return;
-  if (rows.length <= maxLines && model.getValueLength() <= maxChars) return [1, rows.length];
+  if (!partialStart && !partialEnd && rows.length <= maxLines && model.getValueLength() <= maxChars) return [1, rows.length];
   const before = blockOf(rows[first - 1]), after = blockOf(rows[last - 1]);
   if (before || after) {
-    if (before !== after) return;
+    if (before !== after || before?.truncated) return;
     while (first > 1 && rows[first - 2] === before && last - first < maxLines) first--;
     while (last < rows.length && blockOf(rows[last]) === after && last - first < maxLines) last++;
     if (last - first >= maxLines || end(last) - start(first) > maxChars || !rows[last - 1].closed) return;
@@ -97,6 +97,7 @@ function bounds(model, rows, first, last) {
       if (last - first + 1 >= maxLines || end(last + 1) - start(first) > maxChars) return;
       last++;
     }
+    if ((first === 1 && partialStart) || (last === rows.length && partialEnd)) return;
   }
   const left = Math.max(1, first - neighbors), right = Math.min(rows.length, last + neighbors);
   while (first > left && !rows[first - 2] && last - first + 1 < maxLines && end(last) - start(first - 1) <= maxChars) first--;
@@ -105,16 +106,16 @@ function bounds(model, rows, first, last) {
 }
 
 export function createFormatter(model, text) {
-  let rows = scanText(text), cache;
+  let rows = scanText(text), cache, initial, partialStart = false, partialEnd = false;
   model.onDidChangeContent(event => {
     cache = null;
-    rows = updateRows(rows, model, event.changes);
+    rows = updateRows(rows, model, event.changes, initial);
   });
 
   function excerpt(selection) {
     const {startLineNumber:first, endLineNumber:last} = selection;
     if (!cache || first !== cache.first || last !== cache.last) {
-      const range = bounds(model, rows, first, last);
+      const range = bounds(model, rows, first, last, partialStart, partialEnd);
       if (!range) { cache = {first, last}; return; }
       const [from, to] = range;
       const base = model.getOffsetAt({lineNumber:from, column:1});
@@ -129,6 +130,15 @@ export function createFormatter(model, text) {
   }
 
   return {
+    boundary(incoming, hasPrevious = false, hasNext = false) {
+      partialStart = hasPrevious;
+      partialEnd = hasNext;
+      cache = null;
+      if (initial || incoming) {
+        initial = incoming ? {...incoming, truncated:true} : null;
+        rows = scanText(model.getValue(), initial);
+      }
+    },
     available(selection) { return !!excerpt(selection); },
     active(selection) {
       const context = excerpt(selection);

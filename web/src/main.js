@@ -93,8 +93,8 @@ function updateFormatButtons() {
   if (formatFrame) return;
   formatFrame = requestAnimationFrame(() => {
     formatFrame = 0;
-    const active = editor && editorModule ? editorModule.getActiveMarkdown(editor) : new Set();
-    const available = !editor || ((!paged || (paged.ready && !paged.outside && !paged.window.cuts.length)) && editorModule.canFormatSelection(editor));
+    const active = editor && editorModule && !paged?.contextPending ? editorModule.getActiveMarkdown(editor) : new Set();
+    const available = !editor || ((!paged || paged.canFormat) && editorModule.canFormatSelection(editor));
     for (const button of document.querySelectorAll('[data-markdown]')) {
       button.disabled = !available;
       const pressed = active.has(button.dataset.markdown);
@@ -378,10 +378,13 @@ function setDiskSource(metadata) {
   $('#preview').dataset.source = 'disk';
 }
 function setSource(text, preserveSelection = false) {
+  // A paged selection is local to the old projection. Reusing its model or
+  // scroll offset for a newly loaded small file would move the caret at random.
+  const wasPaged = !!paged;
   releaseSource();
   delete $('#preview').dataset.source;
   const large = isLargeText(text);
-  if (large) disposeEditor();
+  if (large || wasPaged) disposeEditor();
   setSize(text.length, large);
   if (editor) editorModule.updateEditorSize(editor, state.large);
   if (!editor) { state.text = text; return; }
@@ -506,7 +509,7 @@ function applyTheme(value) {
 for (const button of document.querySelectorAll('[data-layout]')) button.onclick=()=>{applyLayout(button.dataset.layout);bridge('layout',{layout:state.layout});};
 for (const button of document.querySelectorAll('[data-markdown]')) button.onclick=()=>{
   if (state.layout === 'preview') return;
-  ensureEditor().then(instance => { if (state.layout !== 'preview') editorModule.insertMarkdown(instance, button.dataset.markdown, Object.fromEntries(['tableHeader','tableContent','imageDescription','imageUrl','linkText'].map(key => [key, t(key)])));  }).catch(() => {});
+  ensureEditor().then(instance => { if (state.layout !== 'preview' && (!paged || paged.canFormat)) editorModule.insertMarkdown(instance, button.dataset.markdown, Object.fromEntries(['tableHeader','tableContent','imageDescription','imageUrl','linkText'].map(key => [key, t(key)])));  }).catch(() => {});
 };
 const themeButton = $('#theme');
 const themeMenu = $('#theme-menu');

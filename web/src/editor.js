@@ -71,6 +71,10 @@ export function createEditor(container, theme, text) {
   return editor;
 }
 
+export function setWindowBoundary(editor, incoming, hasPrevious, hasNext) {
+  formatters.get(editor.getModel()).boundary(incoming, hasPrevious, hasNext);
+}
+
 export function getActiveMarkdown(editor) {
   const model = editor.getModel(), selection = editor.getSelection();
   if (!model || !selection) return new Set();

@@ -9,7 +9,7 @@ export function documentSource(metadata, bridge, failed, onFailure = () => {}) {
   const {id} = metadata;
   const book = new PieceDocument(metadata);
   const pending = new Map(), writes = new Map(), reads = new Map();
-  let closed = false, indexTask, error, promote = !!metadata.promote;
+  let closed = false, indexTask, fenceTask, error, promote = !!metadata.promote;
   function request(type, data) {
     if (closed || error) return Promise.reject(new Error(error || failed()));
     return new Promise((resolve, reject) => {
@@ -36,6 +36,18 @@ export function documentSource(metadata, bridge, failed, onFailure = () => {}) {
   async function indexRest() {
     while (!book.ready) await read(book.scanned, Math.min(readSize, book.length - book.scanned));
     return book;
+  }
+  async function scanFences(line, version) {
+    // Structural edits can invalidate later block boundaries. Repair this
+    // prefix lazily, independently of text display and only when needed.
+    const fences = book.fences, end = book.offsetAt(line);
+    fences.carry = '';
+    for (let start = book.offsetAt(fences.through); start < end;) {
+      const text = await read(start, Math.min(readSize, end - start));
+      if (version !== book.version || closed) throw new Error(failed());
+      fences.scan(text, false);
+      start += text.length;
+    }
   }
   function send(change) {
     // Send synchronously, in event order, before an immediate Save/Close can
@@ -78,6 +90,17 @@ export function documentSource(metadata, bridge, failed, onFailure = () => {}) {
       if (book.ready) return Promise.resolve(book);
       indexTask ||= indexRest().finally(() => { indexTask = null; });
       return indexTask;
+    },
+    async fenceBefore(line) {
+      const version = book.version;
+      while (!book.fences.known(line)) {
+        if (fenceTask?.version !== version) fenceTask = {version, promise:scanFences(line, version)};
+        const task = fenceTask;
+        try { await task.promise; }
+        finally { if (fenceTask === task) fenceTask = null; }
+        if (closed || version !== book.version) throw new Error(failed());
+      }
+      return book.fences.before(line);
     },
     promote() {
       if (promote && book.ready) send(book.install(book.state(0)));

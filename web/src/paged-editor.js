@@ -89,6 +89,7 @@ export class PagedEditor {
     this.disposables = [];
     this.removeZones();
     this.module.pagedOptions(this.editor, null);
+    this.module.setWindowBoundary(this.editor, null);
     for (const key of ['source','start','end','firstLine','lines','modelUnits','version']) delete this.container.dataset[key];
     this.container.removeAttribute('aria-busy');
     this.window = this.parked = null;
@@ -158,6 +159,30 @@ export class PagedEditor {
     this.request++;
     this.apply(parked.window, this.center(this.head));
   }
+  updateContext() {
+    const {window, book, source} = this;
+    const line = this.rows.line(window.first);
+    const version = source.version;
+    const use = incoming => {
+      this.module.setWindowBoundary(this.editor, incoming, window.start > 0, window.end < book.length);
+      this.contextPending = false;
+    };
+    if (window.cuts.length || book.fences.known(line)) {
+      use(book.fences.before(line));
+      return;
+    }
+    this.contextPending = true;
+    source.fenceBefore(line).then(incoming => {
+      if (this.disposed || window !== this.window || version !== source.version) return;
+      use(incoming);
+      this.windowChanged();
+    }, () => {
+      // Keep structural formatting off if the prefix cannot be verified.
+    });
+  }
+  get canFormat() {
+    return this.ready && !this.contextPending && !this.outside && !this.window.cuts.length;
+  }
   apply(window, top, reset = true) {
     const editor = this.editor;
     this.installing = true;
@@ -178,6 +203,7 @@ export class PagedEditor {
       editor.setScrollLeft(left, 1);
       editor.setScrollTop(top, 1);
       this.annotate();
+      this.updateContext();
       this.loading(false);
     } finally { this.installing = false; }
     this.windowChanged();
@@ -312,7 +338,10 @@ export class PagedEditor {
     const first = edits.at(-1);
     const after = first.rangeOffset + first.text.length;
     const group = this.composing ? 'composition' : a === b || (first.rangeOffset === a && first.rangeLength === b-a);
-    this.source.change(edits, {group, before:b, after});
+    const line = event.changes[0].range.startLineNumber;
+    const lineText = !remoteSelection && !previous.cuts.length && edits.length === 1 &&
+      !first.text.includes('\n') && this.model.getLineLength(line) <= 8192 ? this.model.getLineContent(line) : null;
+    this.source.change(edits, {group, before:b, after, lineText});
     this.request++;
     this.rows = new EditorRows(this.book);
     this.anchor = this.head = after;
@@ -344,6 +373,7 @@ export class PagedEditor {
       } finally { this.installing = false; }
     }
     this.annotate();
+    if (this.contextPending) this.updateContext();
     this.schedule();
     this.changed(edits);
   }

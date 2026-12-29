@@ -1,3 +1,5 @@
+import {FenceIndex} from './fence-index.js';
+
 // A very long source line spans several editor rows, without extra LFs on disk.
 export const rowWidth = 1024;
 
@@ -66,6 +68,7 @@ export class PieceDocument {
     this.length = length;
     this.version = version;
     this.breaks = new Newlines();
+    this.fences = new FenceIndex();
     this.scanned = 0;
     this.undo = [];
     this.redo = [];
@@ -85,6 +88,7 @@ export class PieceDocument {
       }
     }
     this.scanned += text.length;
+    this.fences.scan(text, this.ready);
     if (this.ready) {
       if (this.pieces.length > 2) this.breaks.sort();
       this.reindex();
@@ -146,7 +150,7 @@ export class PieceDocument {
   }
   // Changes use the same pre-edit coordinates, in descending order, including
   // multiple insertions at one offset. Serialize only newly inserted units.
-  change(changes, {group = false, now = Date.now(), before, after} = {}) {
+  change(changes, {group = false, now = Date.now(), before, after, lineText} = {}) {
     if (!this.ready || !changes.length) throw new Error('Document index not ready');
     const pieces = [], parts = [];
     const shared = changes.length > 1 && changes[0].text?.length >= 1024 &&
@@ -170,6 +174,15 @@ export class PieceDocument {
     before ??= first.rangeOffset + first.rangeLength;
     after ??= first.rangeOffset + first.text.length;
     const next = {pieces, length:this.length + delta, cursor:after};
+    const line = this.lineAt(first.rangeOffset);
+    const append = parts.join('');
+    const stable = changes.length === 1 && this.lineAt(first.rangeOffset + first.rangeLength) === line &&
+      this.fences.unchanged(line, lineText);
+    if (!stable) {
+      this.fences.invalidate(line, append);
+      if (!first.rangeOffset && first.rangeLength === this.length && changes.length === 1)
+        this.fences.scan(append, true);
+    }
     const kind = group === 'composition' ? group : group && changes.length === 1 && !first.text.includes('\n') &&
       (added > 0 && added <= 4 ? 'type' : !added && first.rangeLength <= 2 ? 'erase' : null);
     const previous = this.undo.at(-1);
@@ -181,9 +194,10 @@ export class PieceDocument {
     if (merged) {
       this.historyCost -= previous.cost;
       previous.after = next;
+      previous.line = Math.min(previous.line, line);
       previous.cost = previous.before.pieces.length + next.pieces.length;
     } else {
-      this.undo.push({before:this.state(before), after:next, cost:this.pieces.length + next.pieces.length});
+      this.undo.push({before:this.state(before), after:next, line, cost:this.pieces.length + next.pieces.length});
     }
     this.historyCost += this.undo.at(-1).cost;
     this.typing = kind ? {time:now, kind} : null;
@@ -192,7 +206,7 @@ export class PieceDocument {
     while (this.undo.length > 1 && (this.historyCost > 500000 || this.undo.length > 1000)) {
       this.historyCost -= this.undo.shift().cost;
     }
-    return this.install(next, parts.join(''));
+    return this.install(next, append);
   }
   history(direction) {
     const undo = direction === 'undo';
@@ -202,6 +216,7 @@ export class PieceDocument {
     this.historyCost += (undo ? -1 : 1) * transaction.cost;
     (undo ? this.redo : this.undo).push(transaction);
     const next = undo ? transaction.before : transaction.after;
+    this.fences.invalidate(transaction.line);
     return {change:this.install(next), cursor:next.cursor};
   }
 }
