@@ -9,13 +9,19 @@ const path = require('node:path');
 (async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'markdownre-test-pdf-batches-'));
   const file = path.join(dir, 'long.md'), pdf = path.join(dir, 'long.pdf');
-  const labels = Array.from({length:820}, (_, i) => 'BatchRow' + String(i + 1).padStart(4, '0'));
+  const stress = process.env.MARKDOWNRE_PDF_STRESS === '1';
+  const labels = Array.from({length:stress ? 90000 : 820}, (_, i) => 'BatchRow' + String(i + 1).padStart(5, '0'));
   const paragraphs = values => values.map(label => label + ' **text**\n\n').join('');
-  const table = '| ColumnA | ColumnB |\n|---|---|\n' + labels.slice(640).map(label => '| ' + label + ' | Data |\n').join('');
-  // Exceed the disk-cache threshold with sparse input, keeping the printable
-  // pages small enough to inspect every marker in a real Chromium export.
-  await fs.writeFile(file, paragraphs(labels.slice(0, 320)) + '           \n'.repeat(90000) +
-    paragraphs(labels.slice(320, 640)) + table);
+  if (stress) {
+    // Every source line must survive printing in order. Only the test driver
+    // constructs the reference list. The app records per-batch counters.
+    await fs.writeFile(file, labels.join('\n'));
+  } else {
+    const table = '| ColumnA | ColumnB |\n|---|---|\n' + labels.slice(640).map(label => '| ' + label + ' | Data |\n').join('');
+    // Force disk mode and a definition read far from the referring page.
+    await fs.writeFile(file, '[' + labels[0] + '][far]\n\n' + paragraphs(labels.slice(1, 320)) + '           \n'.repeat(90000) +
+      paragraphs(labels.slice(320, 640)) + table + '\n[far]: https://example.test/linked\n');
+  }
   const app = await _electron.launch({
     executablePath:process.env.ELECTRON_TEST_BINARY || require('electron'),
     args:[...(process.env.ELECTRON_TEST_PACKAGED ? [] : [path.resolve(__dirname, '..')]),
@@ -31,13 +37,19 @@ const path = require('node:path');
       const win = BaseWindow.getAllWindows().find(w => w.active);
       const contents = win.active.view.webContents;
       const print = contents.printToPDF.bind(contents);
-      const stats = globalThis.pdfStats = {batches:[], errors:[]};
+      const stats = globalThis.pdfStats = {batches:[], errors:[], rows:0};
       contents.printToPDF = async options => {
         const batch = await contents.executeJavaScript(
           '(() => {const preview = document.querySelector("#pdf-export-root #preview");' +
           'return {roots:document.querySelectorAll("#pdf-export-root").length,' +
-          'labels:preview.textContent.match(/BatchRow[0-9]{4}/g) || [],' +
+          'links:preview.querySelectorAll("a[href]").length,' +
+          'labels:preview.textContent.match(/BatchRow[0-9]{5}/g) || [],' +
           'elements:preview.querySelectorAll("*").length}})()');
+        for (const label of batch.labels) {
+          if (Number(label.slice(8)) !== ++stats.rows) throw new Error('Incorrect row ' + stats.rows + ' in print DOM');
+        }
+        batch.rows = batch.labels.length;
+        delete batch.labels;
         const bytes = await print(options);
         stats.batches.push({...batch, bytes:bytes.length});
         return bytes;
@@ -50,36 +62,50 @@ const path = require('node:path');
       win.focus();
       Menu.getApplicationMenu().getMenuItemById('file').submenu.getMenuItemById('exportPdf').click();
     }, pdf);
-    for (let i = 0; i < 1200; i++) {
+    for (let i = 0; i < (stress ? 9000 : 1200); i++) {
       if (await app.evaluate(({BaseWindow}) => {
         const stats = globalThis.pdfStats;
         return stats.errors.length || (stats.batches.length && !BaseWindow.getAllWindows().find(w => w.active).active.exportingPDF);
       })) break;
       await page.waitForTimeout(100);
     }
-    const {errors:dialogs, batches} = await app.evaluate(() => globalThis.pdfStats);
+    const {errors:dialogs, batches, rows} = await app.evaluate(() => globalThis.pdfStats);
     assert.deepEqual(dialogs, []);
     assert.deepEqual(errors, []);
     assert.ok(batches.length >= 3, 'Expected several native print jobs');
-    assert.ok(batches.every(b => b.roots === 1 && b.labels.length && b.labels.length < 500 && b.elements < 2000),
+    assert.ok(batches.every(b => b.roots === 1 && b.rows && b.rows <= 432 && b.elements < 2000),
       'An empty or unbounded print DOM was mounted');
-    assert.deepEqual(batches.flatMap(b => b.labels), labels);
+    assert.equal(rows, labels.length);
+    if (!stress) assert.equal(batches[0].links, 1);
     assert.equal(await page.locator('#pdf-export-root').count(), 0);
     assert.equal(await page.locator('#preview').count(), 1);
-    const bytes = await fs.readFile(pdf);
-    const doc = await PDFDocument.load(bytes, {throwOnInvalidObject:true});
-    assert.ok(doc.getPageCount() >= batches.length);
-    assert.ok(batches.every(b => b.bytes < bytes.length));
-    const parsed = spawnSync('pdftotext', ['-layout', pdf, '-'], {encoding:'utf8'});
+    const {size} = await fs.stat(pdf);
+    let pages;
+    if (stress) {
+      const info = spawnSync('pdfinfo', [pdf], {encoding:'utf8'});
+      assert.equal(info.status, 0, info.error?.message ?? info.stderr);
+      pages = Number(/^Pages:\s+(\d+)/m.exec(info.stdout)?.[1]);
+    } else {
+      const doc = await PDFDocument.load(await fs.readFile(pdf), {throwOnInvalidObject:true});
+      pages = doc.getPageCount();
+    }
+    assert.ok(pages >= batches.length);
+    assert.ok(batches.every(b => b.bytes < size));
+    const parsed = spawnSync('pdftotext', ['-layout', pdf, '-'], {encoding:'utf8', maxBuffer:8 * 1024 * 1024});
     if (!parsed.error) {
       assert.equal(parsed.status, 0, parsed.stderr);
-      assert.deepEqual(parsed.stdout.match(/BatchRow[0-9]{4}/g), labels, 'Missing or duplicated printed text');
+      let checked = 0;
+      for (const [actual] of parsed.stdout.matchAll(/BatchRow[0-9]{5}/g)) {
+        assert.equal(actual, labels[checked], 'Missing or duplicated printed text at ' + (checked + 1));
+        checked++;
+      }
+      assert.equal(checked, labels.length);
       for (const text of parsed.stdout.split('\f').filter(p => p.includes('Data')))
         assert.ok(text.includes('ColumnA') && text.includes('ColumnB'), 'Missing repeated table header');
-    } else if (parsed.error.code !== 'ENOENT') throw parsed.error;
-    console.log('PASS: disk-backed PDF export', {batches:batches.length, pages:doc.getPageCount(),
+    } else if (stress || parsed.error.code !== 'ENOENT') throw parsed.error;
+    console.log('PASS: disk-backed PDF export', {rows, batches:batches.length, pages, maxRows:Math.max(...batches.map(b => b.rows)),
       maxElements:Math.max(...batches.map(b => b.elements)), maxBatchBytes:Math.max(...batches.map(b => b.bytes)),
-      bytes:bytes.length, checkedText:!parsed.error});
+      bytes:size, checkedText:!parsed.error});
   } finally {
     await app.close();
     await fs.rm(dir, {recursive:true, force:true});
