@@ -6,7 +6,8 @@ const low = /[\uDC00-\uDFFF]/, high = /[\uD800-\uDBFF]/;
 export class FindReader {
   pages = [];
   loads = 0;
-  constructor(length, size = blockSize) {
+  constructor(length, size = blockSize, offset = 0) {
+    this.offset = offset;
     this.length = length;
     this.size = size;
   }
@@ -24,12 +25,12 @@ export class FindReader {
     for (;;) {
       const end = Math.min(nominal + this.size, this.length);
       let start = this.pages.some(page => page.end === nominal - 1) ? nominal - 1 : nominal;
-      let text = yield {type:'read', start, length:end - start};
+      let text = yield {type:'read', start:this.offset + start, length:end - start};
       if (text == null && start > 0 && start === nominal) {
         // Random access after an eviction can land on a low surrogate.
         // Retry one unit earlier only if that proves it is a pair.
         start--;
-        text = yield {type:'read', start, length:end - start};
+        text = yield {type:'read', start:this.offset + start, length:end - start};
         if (!text || !high.test(text[0]) || !low.test(text[1])) throw new Error('Invalid read');
       }
       if (!text || text.length < end - start - 1 || text.length > end - start ||

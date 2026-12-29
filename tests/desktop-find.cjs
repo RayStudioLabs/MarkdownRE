@@ -41,6 +41,34 @@ const {_electron: electron} = require('playwright');
     await query.press('Shift+Enter');
     await checkCount('4 / 4');
     await checkVisibleHit('hit', 'p'); // across an emphasis boundary
+    await button('find-regex').click();
+    await query.fill('^First h(?=it)');
+    await checkCount('1 / 1');
+    await checkVisibleHit('First h', 'h1');
+    // Simulate an unresponsive regex engine without deliberately running an
+    // expensive expression. The next query must get a new, usable worker.
+    await page.evaluate(() => {
+      const post = Worker.prototype.postMessage;
+      window.restorePost = () => { Worker.prototype.postMessage = post; };
+      Worker.prototype.postMessage = function(data, ...args) {
+        if (data?.type === 'start' && data.pattern?.source === 'stall') return;
+        return post.call(this, data, ...args);
+      };
+    });
+    await query.fill('stall');
+    await button('find-error').waitFor({state:'visible', timeout:12000});
+    assert.ok((await button('find-error').textContent()).trim());
+    assert.ok(await button('find-next').isDisabled());
+    await page.evaluate(() => window.restorePost());
+    await query.fill('h(?=it)it');
+    await checkCount('1 / 4');
+    assert.ok(await button('find-error').isHidden());
+    await query.press('Shift+Enter');
+    await checkCount('4 / 4');
+    await checkVisibleHit('hit', 'p');
+    await button('find-regex').click();
+    await query.fill('hit');
+    await checkCount('1 / 4');
     await button('find-close').click();
     await page.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f');
     assert(await query.isVisible());

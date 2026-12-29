@@ -99,12 +99,14 @@ test('long captures, lookbehind, reverse matching and backreferences span evicte
   ]) compare(pair, pattern, 127);
 });
 
-test('a million results retain one page and sparse anchors, with exact forward and reverse seeks', () => {
-  const count = 1000000, length = count * 3;
+test('dense matches retain one page and sparse anchors, with exact forward and reverse seeks', () => {
+  const count = process.env.MARKDOWNRE_FIND_STRESS === '1' ? 10000000 : 1000000;
+  const length = count * 3;
   const options = {pattern:/(?<n>x)(9)/gimu, length};
-  let reads = 0;
+  let reads = 0, maxRead = 0, maxWrite = 0;
   const source = (start, length) => {
     reads++;
+    maxRead = Math.max(maxRead, length);
     const offset = start % 3;
     return 'x9 '.repeat(Math.ceil((length + offset)/3)).slice(offset,offset + length);
   };
@@ -113,7 +115,8 @@ test('a million results retain one page and sparse anchors, with exact forward a
   assert.equal(index.index, Math.ceil(619999/3));
   assert.equal(index.pairs.length, pageSize * 2);
   assert.equal(index.checkpoints.length, Math.ceil(count/pageSize));
-  assert.ok(reads < 55);
+  const searchReads = reads;
+  assert.equal(searchReads, Math.ceil(length / 65536));
   for (const i of [0, count-1, pageSize, pageSize - 1, 705432]) {
     reads = 0;
     const page = execute({...options, page:requestPage(i, index)}, source);
@@ -121,16 +124,24 @@ test('a million results retain one page and sparse anchors, with exact forward a
     assert.deepEqual([...page.pairs.slice(n,n+2)], [i * 3, i * 3 + 2]);
     assert.ok(reads <= 3);
   }
+  reads = 0;
   let written = 0, chunks = 0;
   execute({...options, replacement:{regex:true, template:'$2$<n>'}}, source, chunk => {
     const offset = written % 3;
     const expected = '9x '.repeat(Math.ceil((chunk.length + offset) / 3));
     assert.equal(chunk, expected.slice(offset,offset + chunk.length));
+    maxWrite = Math.max(maxWrite, chunk.length);
     written += chunk.length;
     chunks++;
   });
   assert.equal(written, length);
   assert.equal(chunks, Math.ceil(length / 65536));
+  assert.equal(maxRead, 65536);
+  assert.equal(maxWrite, 65536);
+  if (process.env.MARKDOWNRE_FIND_STRESS === '1') {
+    console.log({length, count, searchReads, replaceReads:reads, chunks, maxRead, maxWrite,
+      pairs:index.pairs.length / 2, checkpoints:index.checkpoints.length});
+  }
 });
 
 test('zero-width page seeks retain lookbehind and skip split surrogates on random reads', () => {

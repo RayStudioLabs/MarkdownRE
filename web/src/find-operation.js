@@ -53,9 +53,31 @@ function* scan(reader, pattern, width, pos, limit, emit) {
 
 // Yields only bounded read/write messages. A replacement never accumulates
 // the input, output or a per-match edit list. All offsets are logical UTF-16.
-export function* createFindOperation({length, pattern, width, anchor = 0, page, replacement}, blockSize) {
+export function* createFindOperation({length, pattern, width, anchor = 0, page, replacement, blocks}, blockSize) {
   const reader = new FindReader(length, blockSize);
+  // The rendered preview of a small file searches visible blocks separately,
+  // preserving anchors and matches that span inline formatting. Neighboring
+  // blocks may share a zero-width offset, so resume by ordinal in this mode.
+  if (blocks && page) page = {...page, skip:page.base};
   const index = !replacement && new FindIndex(anchor, page);
+  if (blocks) {
+    function* record(start, end) { return index.record(start, end); }
+    for (const [start, size] of blocks) {
+      if (size <= reader.size) {
+        const window = yield* reader.window(start, start + size);
+        if ((yield* native(pattern, window, start, start + size, record)) === Infinity) break;
+      } else {
+        const section = new FindReader(size, reader.size, start);
+        let complete = false;
+        yield* scan(section, pattern, width, 0, size, function* (a, b) {
+          complete = index.record(start + a, start + b);
+          return complete;
+        });
+        if (complete) break;
+      }
+    }
+    return index.result();
+  }
   const writer = replacement && new FindWriter(reader);
   const parts = replacement && replacementParts(replacement.template, replacement.regex);
   const hit = replacement?.hit;

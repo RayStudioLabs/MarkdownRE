@@ -1,3 +1,5 @@
+import {isLargeDocument} from './document-size.js';
+
 // Global engines can report a zero-width \B between the surrogate halves of
 // e.g. "a😀b". Such an offset cannot be edited or read from a UTF-16 cache.
 // Advance to the next scalar and resume, just as for a valid empty match.
@@ -40,11 +42,39 @@ export function replacementParts(template, regex) {
   };
 }
 
-export function compileReplacement(template, regex) {
-  const parts = replacementParts(template, regex);
-  return match => {
-    let value = '';
-    for (const part of parts(match)) value += part;
-    return value;
+// Small editors retain their normal undo stack. Hold at most one ordinary
+// document's output, switching to the same append protocol before it grows
+// into a long file. Matching and expansion stay in the worker.
+export function bufferedReplacement(length, lines, publish, beginDisk) {
+  const chunks = [];
+  let disk, cancelled = false;
+  return {
+    async append(text) {
+      if (cancelled) throw new Error('Cancelled');
+      if (disk) return disk.append(text);
+      length += text.length;
+      for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n',i+1)) lines++;
+      if (!isLargeDocument(length,lines)) {
+        chunks.push(text);
+        return;
+      }
+      disk = beginDisk();
+      for (const chunk of chunks) await disk.append(chunk);
+      chunks.length = 0;
+      await disk.append(text);
+    },
+    commit() {
+      if (cancelled) throw new Error('Cancelled');
+      if (disk) return disk.commit();
+      const text = chunks.join('');
+      chunks.length = 0;
+      publish(text);
+      return text.length;
+    },
+    abort() {
+      cancelled = true;
+      chunks.length = 0;
+      disk?.abort();
+    }
   };
 }

@@ -107,7 +107,7 @@ const path = require('node:path');
       await page.locator('#save-file').click();
       await waitSaved(expected);
     }
-    // Start with a non-empty selection in the previous window, then undo
+    // Insert enough text to change windows, then undo
     // and paste again in the same turn. Its caret belongs to the new view.
     await focus();
     await page.evaluate(value => {

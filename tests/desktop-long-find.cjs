@@ -136,6 +136,25 @@ const path = require('node:path');
     await check('x9', 4);
     await page.locator('button[data-layout=editor]').click();
     await count('1 / 1000000');
+
+    // One hit and one capture both span the entire set of cache pages. The
+    // replacement must copy the body by range and remain one undo operation.
+    await query.fill('(?<heading># Header)(?<body>[\\s\\S]*)(?<tail># Tail)');
+    await count('1 / 1');
+    await field.fill('$<tail>$<body>$<heading>');
+    await locate('replace-one').click();
+    await count('0 / 0');
+    assert.equal(await app.evaluate(async ({BaseWindow}) => {
+      const doc = BaseWindow.getAllWindows().find(win => win.active).active;
+      const expected = '# Tail\n\n' + ('x9 '.repeat(10) + '\n').repeat(100000) + '\n# Header';
+      return (await doc.source.text()) === expected;
+    }), true);
+    await locate('undo').click();
+    await count('1 / 1');
+    await check('x9', 6);
+    console.log('PASS single cross-page capture and one undo', original.length, 'UTF-16 units');
+    await query.fill('(?<letter>x)(9)');
+    await count('1 / 1000000');
     await hold();
     await page.locator('.monaco-editor .view-lines').click({position:{x:4, y:8}});
     await page.keyboard.insertText('USER_EDIT');

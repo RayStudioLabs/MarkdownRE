@@ -1,35 +1,11 @@
 import {indexPreview, visibleOffsets} from './find-preview.js';
 import FindWorker from './find-worker.js?worker';
 import {startFind} from './long-find.js';
-import {compileReplacement, replacementParts, scalarMatches} from './find-replace.js';
-import {requestPage} from './find-index.js';
-import {isLargeDocument} from './document-size.js';
+import {bufferedReplacement, scalarMatches} from './find-replace.js';
+import {FindIndex, requestPage} from './find-index.js';
 
 const byId = id => document.getElementById(id);
 const runFind = options => startFind(FindWorker, options);
-
-function matchesIn(text, pattern, offset = 0) {
-  return Array.from(scalarMatches(text, pattern), match => ({
-    start:offset + match.index, end:offset + match.index + match[0].length, match
-  }));
-}
-
-// A short input can produce a large result, e.g. a zero-width match and a
-// long template. Count expansions before building Monaco's list of edits.
-function largeResult(model, hits, parts) {
-  let length = model.getValueLength(), lines = model.getLineCount();
-  const count = (text, direction) => {
-    length += direction * text.length;
-    for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) lines += direction;
-  };
-  for (const hit of hits) count(hit.match[0], -1);
-  for (const hit of hits) for (const part of parts(hit.match)) {
-    if (isLargeDocument(length + part.length, lines)) return true;
-    count(part, 1);
-    if (isLargeDocument(length, lines)) return true;
-  }
-  return false;
-}
 
 export function setupFind({getEditor, getLayout, translate, getPages, getText, getSource, getPaged = () => null, isLarge, promote}) {
   const panel = byId('find-panel'), preview = byId('preview'), query = byId('find-query');
@@ -40,14 +16,14 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
   const caseButton = byId('find-case'), regexButton = byId('find-regex');
   const pressed = button => button.getAttribute('aria-pressed') === 'true';
   const canEdit = () => getLayout() !== 'preview' && !!getEditor() && !!getSource() === !!getPaged();
-  let hits = [], current = 0, invalid = false;
+  let current = 0, invalid = false, visible;
   let spans = [], domIndex, previewCurrent = false;
   let decoration, decorationOwner, fallbackRange, pinnedTop, navigation = 0, revealing = false;
   let cancelSearch, cancelReplace, positions, longPattern, searchFailed, searchedSource, searchedVersion;
   const fresh = () => getSource() === searchedSource && searchedSource?.version === searchedVersion;
-  const size = () => positions ? positions.count : hits.length;
+  const size = () => positions?.count ?? 0;
   const hitAt = i => {
-    if (!positions) return hits[i];
+    if (!positions) return null;
     const offset = 2 * (i - positions.base);
     if (offset < 0 || offset >= positions.pairs.length) return null;
     return {start:positions.pairs[offset], end:positions.pairs[offset + 1]};
@@ -64,8 +40,10 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
   }
 
   function displayCount() {
-    count.textContent = invalid ? translate('invalidRegex') : searchFailed === 'findTooComplex' ? translate(searchFailed) :
-      searchFailed ? '!' : cancelSearch || cancelReplace ? '…' :
+    const error = byId('find-error');
+    error.hidden = !searchFailed;
+    error.textContent = searchFailed ? translate(searchFailed) : '';
+    count.textContent = invalid ? translate('invalidRegex') : searchFailed ? '!' : cancelSearch || cancelReplace ? '…' :
       query.value ? `${size() ? current + 1 : 0} / ${size()}` : '';
     count.title = searchFailed ? translate(searchFailed) : '';
     count.classList.toggle('invalid', invalid || !!searchFailed);
@@ -181,7 +159,7 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
     searchFailed = false;
     searchedSource = getSource();
     searchedVersion = searchedSource?.version;
-    hits = [];
+    visible = null;
     invalid = false;
     if (query.value) {
       const source = pressed(regexButton) ? query.value : query.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -189,9 +167,16 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
       try { pattern = new RegExp(source, pressed(caseButton) ? 'gmu' : 'gimu'); }
       catch { invalid = true; }
       longPattern = pattern;
-      if (pattern && (searchedSource || isLarge()) && (canEdit() || previewCurrent)) {
+      const long = searchedSource || isLarge();
+      const editable = canEdit();
+      if (!long && !editable && previewCurrent) {
+        domIndex ||= indexPreview(preview);
+        const groups = domIndex.groups.filter(group => group.block !== preview || group.text.trim());
+        visible = {length:domIndex.length, read:domIndex.read, blocks:groups.map(g => [g.start,g.text.length])};
+      }
+      if (pattern && (long || pressed(regexButton)) && (editable || previewCurrent)) {
         cancelSearch = runFind({
-          getText, source:searchedSource, pattern, anchor, width:pressed(regexButton) ? 0 : query.value.length,
+          getText, source:searchedSource, preview:visible, pattern, anchor, width:pressed(regexButton) ? 0 : query.value.length,
           finish(matches) {
             cancelSearch = null;
             if (!fresh()) { displayCount(); return; }
@@ -201,15 +186,24 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
           },
           fail(reason) { cancelSearch = null; searchFailed = reason; displayCount(); }
         });
-      } else if (pattern && canEdit()) {
-        hits = matchesIn(getText(), pattern);
-      } else if (pattern && getLayout() === 'preview' && previewCurrent) {
-        domIndex ||= indexPreview(preview);
-        hits = domIndex.groups.filter(group => group.block !== preview || group.text.trim())
-          .flatMap(group => matchesIn(group.text, pattern, group.start));
+      } else if (pattern && (editable || visible)) {
+        // Short literal searches stay instant. Use the same compact result
+        // index, without retaining RegExpMatchArrays or their source text.
+        const index = new FindIndex(anchor);
+        function scan(text, offset) {
+          for (const match of scalarMatches(text,pattern)) {
+            const start = offset + match.index;
+            index.record(start,start + match[0].length);
+          }
+        }
+        if (editable) scan(getText(),0);
+        else for (const group of domIndex.groups) {
+          if (group.block !== preview || group.text.trim()) scan(group.text,group.start);
+        }
+        positions = index.result();
       }
     }
-    current = Math.max(0, hits.findIndex(hit => hit.start >= anchor));
+    current = positions?.index ?? 0;
     show(scroll);
   }
 
@@ -219,7 +213,7 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
     searchFailed = false;
     if (positions && !hitAt(index)) {
       cancelSearch = runFind({
-        getText, source:searchedSource, pattern:longPattern, width:pressed(regexButton) ? 0 : query.value.length,
+        getText, source:searchedSource, preview:visible, pattern:longPattern, width:pressed(regexButton) ? 0 : query.value.length,
         page:requestPage(index, positions),
         finish(page) {
           cancelSearch = null;
@@ -271,7 +265,7 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
     decoration?.clear();
     decoration = decorationOwner = null;
     pinnedTop = undefined;
-    hits = [];
+    visible = null;
     domIndex = null;
     if (restoreFocus) {
       if (canEdit()) getEditor().focus(); else preview.focus({preventScroll:true});
@@ -297,49 +291,44 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
     const editor = getEditor(), hit = active(), pattern = longPattern;
     const regex = pressed(regexButton), template = field.value, value = query.value;
     const anchor = length => replaceAll ? 0 : hit.start + length + (hit.start === hit.end ? 1 : 0);
-    let paged = getPaged();
-    if (!paged && promote && largeResult(editor.getModel(), replaceAll ? hits : [hit], replacementParts(template, regex))) {
-      paged = promote();
-      searchedSource = getSource();
-      searchedVersion = searchedSource.version;
-    }
-    if (paged) {
-      // A literal single match is already known exactly, even across windows.
-      if (!replaceAll && !regex && template.length <= 65536) {
-        if (paged.replace(hit.start, hit.end, template)) refresh({anchor:anchor(template.length), scroll:true});
-        return;
-      }
-      const source = getSource(), version = source.version;
-      const start = replaceAll ? 0 : hit.start, end = replaceAll ? source.length : hit.end;
-      const sameEditor = () => !panel.hidden && !row.hidden && !byId('app').inert && canEdit() &&
-        getEditor() === editor && getPaged() === paged && getSource() === source && value === query.value &&
-        template === field.value && pressed(regexButton) === regex && pressed(caseButton) !== pattern.ignoreCase;
-      searchFailed = false;
-      const cancel = runFind({
-        getText, source, pattern, width:regex ? 0 : value.length,
-        replacement:{template, regex, hit:replaceAll ? null : {start,end}},
-        beginReplace:() => paged.beginReplace(start,end),
-        current:() => sameEditor() && pattern === longPattern,
-        finish(length) {
-          if (cancelReplace === cancel) cancelReplace = null;
-          if (sameEditor() && source.version === version + 1) refresh({anchor:anchor(length), scroll:true});
-          else displayCount();
-        },
-        fail(reason) { cancelReplace = null; searchFailed = reason; displayCount(); }
-      });
-      cancelReplace = cancel;
-      displayCount();
+    let paged = getPaged(), source = getSource(), version = source?.version;
+    if (paged && !replaceAll && !regex && template.length <= 65536) {
+      if (paged.replace(hit.start, hit.end, template)) refresh({anchor:anchor(template.length), scroll:true});
       return;
     }
-
-    const replacement = compileReplacement(template, regex);
-    if (!replaceAll) {
-      const text = replacement(hit.match);
-      commit(editor, [{range:modelRange(hit), text, forceMoveMarkers:true}], anchor(text.length));
-      return;
+    const model = editor.getModel();
+    const start = replaceAll ? 0 : hit.start;
+    const end = replaceAll ? source?.length ?? model.getValueLength() : hit.end;
+    function beginReplace() {
+      if (paged) return paged.beginReplace(start,end);
+      const range = modelRange({start,end});
+      return bufferedReplacement(model.getValueLength() - (end - start),
+        model.getLineCount() - (range.endLineNumber - range.startLineNumber),
+        text => commit(editor, [{range, text, forceMoveMarkers:true}], anchor(text.length)),
+        () => {
+          paged = promote();
+          searchedSource = source = getSource();
+          searchedVersion = version = source.version;
+          return paged.beginReplace(start,end);
+        });
     }
-    const edits = hits.map(hit => ({range:modelRange(hit), text:replacement(hit.match), forceMoveMarkers:true}));
-    commit(editor, edits, 0);
+    const sameEditor = () => !panel.hidden && !row.hidden && !byId('app').inert && canEdit() &&
+      getEditor() === editor && getPaged() === paged && getSource() === source && value === query.value &&
+      template === field.value && pressed(regexButton) === regex && pressed(caseButton) !== pattern.ignoreCase;
+    searchFailed = false;
+    const cancel = runFind({
+      getText, source, pattern, width:regex ? 0 : value.length,
+      replacement:{template, regex, hit:replaceAll ? null : {start,end}},
+      beginReplace, current:() => sameEditor() && pattern === longPattern,
+      finish(length) {
+        if (cancelReplace === cancel) cancelReplace = null;
+        if (source && sameEditor() && source.version === version + 1) refresh({anchor:anchor(length), scroll:true});
+        else displayCount();
+      },
+      fail(reason) { cancelReplace = null; searchFailed = reason; displayCount(); }
+    });
+    cancelReplace = cancel;
+    displayCount();
   }
 
   field.oninput = stopReplacement;

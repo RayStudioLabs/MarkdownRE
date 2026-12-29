@@ -82,7 +82,7 @@ export function indexPreview(preview) {
       groups.push(group);
     }
     group.text += node.data;
-    nodes.push({node, start:length});
+    nodes.push({node, start:length, index:nodes.length});
     length += node.length;
   }
   function point(offset) {
@@ -94,7 +94,19 @@ export function indexPreview(preview) {
     return nodes[lo];
   }
   return {
-    groups,
+    groups, length,
+    // Expose just the requested visible text. Large Markdown previews use
+    // the disk source instead, including content outside their mounted DOM.
+    read(start, size) {
+      const end = start + size, parts = [];
+      for (let i = point(start).index; i < nodes.length && nodes[i].start < end; i++) {
+        const {node, start:base} = nodes[i];
+        parts.push(node.data.slice(Math.max(0,start - base),end - base));
+      }
+      const text = parts.join('');
+      if (/[\uDC00-\uDFFF]/.test(text[0])) return null;
+      return /[\uD800-\uDBFF]/.test(text.at(-1)) ? text.slice(0,-1) : text;
+    },
     range(start, end) {
       if (!nodes.length || start < 0 || end > length) return null;
       const a = point(start), b = point(Math.max(start, end - 1));

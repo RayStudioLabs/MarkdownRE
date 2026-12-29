@@ -236,7 +236,8 @@ button { color: inherit; cursor: pointer; }
 #find-panel #toggle-replace { width: 17px; min-width: 17px; height: auto; }
 #toggle-replace[aria-expanded=true] svg { transform: rotate(90deg); }
 #find-count { margin: 0 4px; min-width: 3ch; text-align: center; font-variant-numeric: tabular-nums; }
-#find-query[aria-invalid=true], #find-count.invalid { color: var(--syntax-red); }
+#find-error { grid-column: 1 / -1; padding: 3px 5px; overflow-wrap: anywhere; }
+#find-error, #find-query[aria-invalid=true], #find-count.invalid { color: var(--syntax-red); }
 ::highlight(markdownre-find) { background-color: #ffcd57; color: #201a0c; }
 .monaco-editor .find-current { background: #ffbc4580; outline: 1px solid #b4730d; }
 

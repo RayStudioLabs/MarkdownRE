@@ -3,7 +3,7 @@ import {readSize} from './document-source.js';
 // One outstanding page or output chunk per worker. The watchdog only charges
 // time spent in the worker, not disk I/O, and can interrupt a native regexp
 // even when it never returns control to the worker's event loop.
-export function startFind(FindWorker, {getText, source, width, pattern, anchor, page, replacement,
+export function startFind(FindWorker, {getText, source, width, pattern, anchor, page, replacement, preview,
   beginReplace, current = () => true, finish, fail}, workerTimeout = 6000) {
   const version = source?.version;
   let length = source?.length, local, worker, transaction, cancelled = false;
@@ -12,7 +12,8 @@ export function startFind(FindWorker, {getText, source, width, pattern, anchor, 
   const timer = setTimeout(() => {
     try {
       if (stale()) return failed();
-      if (!source) {
+      if (preview) length = preview.length;
+      else if (!source) {
         local = getText();
         length = local.length;
       }
@@ -21,7 +22,7 @@ export function startFind(FindWorker, {getText, source, width, pattern, anchor, 
       worker = new FindWorker();
       worker.onmessage = receive;
       worker.onerror = worker.onmessageerror = () => failed('findTooComplex');
-      post({type:'start', length, pattern, width, anchor, page, replacement});
+      post({type:'start', length, pattern, width, anchor, page, replacement, blocks:preview?.blocks});
     } catch { failed(); }
   }, page || replacement ? 0 : 120);
 
@@ -51,6 +52,7 @@ export function startFind(FindWorker, {getText, source, width, pattern, anchor, 
         size < 1 || size > readSize || start + size > length) throw new Error('Invalid read');
     // A null response lets the reader verify a split surrogate on a random
     // seek. Every other short or failed read aborts the whole operation.
+    if (preview) return preview.read(start, size);
     if (source) return source.read(start, size).catch(() => null);
     if (/[\uDC00-\uDFFF]/.test(local[start])) return null;
     if (/[\uDC00-\uDFFF]/.test(local[start + size])) size--;

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {compileReplacement} from '../web/src/find-replace.js';
+import {bufferedReplacement, replacementParts} from '../web/src/find-replace.js';
 import {createFindOperation} from '../web/src/find-operation.js';
 import {FindIndex, requestPage} from '../web/src/find-index.js';
 
@@ -42,8 +42,8 @@ test('single and bulk replacements share named, numbered, escaped and literal to
   const match = pattern.exec('x9');
   const template = "$$|$&|$1|$01|$2|$3|$4|$12|$0|$<letter>|$<unknown>|$`|$'";
   const expected = "$|x9|x|x|9||$4|x2|$0|x||$`|$'";
-  assert.equal(compileReplacement(template, true)(match), expected);
-  assert.equal(compileReplacement(template, false)(match), template);
+  assert.equal([...replacementParts(template, true)(match)].join(''), expected);
+  assert.equal([...replacementParts(template, false)(match)].join(''), template);
   assert.equal(replaceMatches('x9 x9', /(?<letter>x)(9)(Y)?/gimu, {template, regex:true}), expected + ' ' + expected);
   assert.equal(replaceMatches('x9', /(x)9/gu, {template:'$<letter>', regex:true}), '$<letter>');
   assert.equal(replaceMatches('x9', /x9/gu, {template, regex:false}), template);
@@ -109,4 +109,54 @@ test('replacement streams scalar-safe LF chunks even at template and capture bou
   const {text:output, chunks} = stream(text, 65536, {pattern,replacement:{template,regex:true}});
   assert.equal(output, text.replace(pattern, template).replace(/\r\n?/g,'\n'));
   assert.ok(chunks.length > 10);
+});
+
+test('rendered searches respect individual block boundaries without joining Markdown blocks', () => {
+  const values = ['xy','abcxyz😀'.repeat(1100),'😀','x','y','xy'];
+  const text = values.join('');
+  let offset = 0;
+  const blocks = values.map(value => {
+    const block = [offset, value.length];
+    offset += value.length;
+    return block;
+  });
+  for (const pattern of [/^xy$/gimu, /x(?=y)/gmu, /(?<=x)y/gmu, /^|$/gmu, /(?:)/gmu, /😀/gmu]) {
+    const expected = values.flatMap((value,i) => Array.from(value.matchAll(pattern), match => {
+      const start = blocks[i][0] + match.index;
+      return [start,start + match[0].length];
+    }).flat());
+    assert.deepEqual(stream(text,25,{pattern,blocks,width:0}).matches, expected);
+  }
+  assert.deepEqual(stream('hilosthit',4,{blocks:[[0,2],[6,3]],pattern:/hit|lost/gmu}).matches,[6,9]);
+});
+
+test('small regex replacements keep native history and larger output promotes only once, with bounded writes', async () => {
+  let changes = [], promoted = 0;
+  const create = () => bufferedReplacement(10,1,text=>changes.push(text), () => {
+    promoted++;
+    const parts = [];
+    return {
+      async append(text) { assert.ok(text.length <= 65536); parts.push(text); },
+      commit() { changes.push(parts); return parts.reduce((n,t)=>n+t.length,0); },
+      abort() { parts.length = 0; }
+    };
+  });
+  const small = create();
+  await small.append('first');
+  await small.append('😀');
+  assert.equal(small.commit(),7);
+  assert.equal(promoted,0);
+  assert.deepEqual(changes,['first😀']);
+  const large = create();
+  for (let i=0;i<5;i++) await large.append(String(i).repeat(65536));
+  assert.equal(promoted,1);
+  assert.equal(changes.length,1);
+  assert.equal(large.commit(),5*65536);
+  assert.deepEqual(changes[1].map(text=>text[0]),['0','1','2','3','4']);
+  const interrupted = create();
+  await interrupted.append('\n'.repeat(3000));
+  interrupted.abort();
+  assert.equal(promoted,2);
+  assert.throws(()=>interrupted.commit(),/Cancelled/);
+  assert.equal(changes.length,2);
 });
