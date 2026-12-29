@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import fs from 'node:fs/promises';
-import {maxPageChars, streamIndex} from '../web/src/preview-index.js';
+import {maxPageChars, readDefinitions, streamIndex} from '../web/src/preview-index.js';
 import {readSize} from '../web/src/document-source.js';
 
 test('the print worker indexes 90k headings but only transfers the next range and its markup', async t => {
-  let result;
+  let result, reads = 0;
   globalThis.self = {postMessage(value) { result = value; }};
   t.after(() => { delete globalThis.self; });
   await import('../web/src/preview-worker.js');
@@ -16,10 +16,20 @@ test('the print worker indexes 90k headings but only transfers the next range an
     assert.ok(result);
     assert.notEqual(result.type, 'error', result.message);
     assert.ok(!result.pages && !result.headings && !result.spans);
+    if (result.type === 'definitions') {
+      assert.equal(message.references, undefined);
+      const references = await readDefinitions(result.ranges, (start, size) => {
+        reads++;
+        assert.ok(size <= 32 * 1024);
+        return text.slice(start, start + size);
+      });
+      return send({...message, references});
+    }
     return result;
   }
-  const text = '# First\n\n[site][url]\n\nFormula $x^2$\n\n![picture](icon.png)\n\n' +
-    '## Content\n'.repeat(90000) + '\n<!--\nPrivate\n-->\n\n# Last\n\n[url]: https://example.org/\n';
+  const extra = ['a', 'b', 'c'].map(id => '[' + id + ']: https://example.org/' + id.repeat(3000)).join('\n');
+  const text = '# First\n\n[site][url] [A][a] [B][b] [C][c]\n\nFormula $x^2$\n\n![picture](icon.png)\n\n' +
+    '## Content\n'.repeat(90000) + '\n<!--\nPrivate\n-->\n\n# Last\n\n[url]: https://example.org/\n' + extra;
   for (let start = 0; start < text.length; start += readSize) {
     const chunk = text.slice(start, start + readSize);
     const last = start + chunk.length === text.length;
@@ -33,6 +43,8 @@ test('the print worker indexes 90k headings but only transfers the next range an
     const {html} = await send({type:'page', number:number++, raw:text.slice(from, to)});
     if (number === 1) {
       assert.match(html, /First/);
+      assert.equal(reads, 1);
+      for (const id of ['a','b','c']) assert.ok(html.includes('https://example.org/' + id.repeat(3000)));
       assert.match(html, /href="https:\/\/example.org\//);
       assert.match(html, /<svg/);
       assert.match(html, /<img src="icon.png"/);
@@ -43,6 +55,15 @@ test('the print worker indexes 90k headings but only transfers the next range an
   assert.equal(count, 90000);
   assert.match(result.html, /Last/);
   assert.ok(number > 600);
+
+  const refs = Array.from({length:50}, (_, i) => '[r' + i + ']');
+  const large = refs.join(' ') + '\n\n' + 'more\n\n'.repeat(150) +
+    refs.map(ref => ref + ': https://example.org/' + 'a'.repeat(3000)).join('\n');
+  const {next} = await send({type:'chunk', text:large, first:true, last:true, skipFirst:true});
+  await self.onmessage({data:{type:'page', print:true, id:1, number:0, raw:large.slice(next.from, next.to)}});
+  assert.equal(result.type, 'error');
+  assert.equal(result.definition, true);
+  assert.match(result.message, /per-page limit/);
 });
 
 test('print indexing keeps cross-page definitions and table headers without an outline copy', () => {

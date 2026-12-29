@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {applyPagePatch, atOrBefore, checkPagePatch, indexMarkdown, maxPageChars, pageInput,
-  planPagePatch} from '../web/src/preview-index.js';
+import {applyPagePatch, atOrBefore, checkPagePatch, DefinitionError, indexMarkdown, maxDefinitionChars, maxPageChars, pageInput,
+  planPagePatch, readDefinitions, streamIndex} from '../web/src/preview-index.js';
 import {PreviewPages} from '../web/src/preview-pages.js';
 import {renderMarkdown} from '../web/src/render.js';
 
@@ -36,7 +36,7 @@ test('long backtick, tilde, math and unclosed fences never create phantom headin
       const body = ('# inside\n``\n\n<em>literal</em>\n').repeat(270);
       const text = 'Before\n\n' + marker + '\n' + body + (closed ? marker + '\n\n# After' : '');
       const {pages, headings, definitions} = verify(text);
-      const preview = pages.map(p => pageInput(p, text.slice(p.from, p.to), definitions));
+      const preview = pages.map(p => pageInput(p, text.slice(p.from, p.to), definitions, text));
       assert.equal(preview.filter(p => p.literal).map(p => p.text).join(''), body);
       assert.deepEqual(headings.map(h => h.title), closed ? ['After'] : []);
     }
@@ -48,9 +48,91 @@ test('ordinary multi-line syntax and links defined outside the preview window su
     '[site][Doc]\n\n' + 'More\n\n'.repeat(200) + '[doc]: https://example.org/\n\nHeading\n===\n';
   const {pages, headings, definitions} = verify(text);
   assert.deepEqual(headings.map(h => h.title), ['Heading']);
-  const inputs = pages.map(p => pageInput(p, text.slice(p.from, p.to), definitions));
+  const inputs = pages.map(p => pageInput(p, text.slice(p.from, p.to), definitions, text));
   assert.match((await renderMarkdown(inputs.find(p => p.text.includes('let x')).text)), /hljs/);
   assert.match((await renderMarkdown(inputs.find(p => p.text.includes('[site]')).text)), /href="https:\/\/example.org\/"/);
+});
+
+test('a reference-heavy stream retains only ranges and reads the requested definitions in order', async () => {
+  const key = i => '标签💡' + 'x'.repeat(945) + i;
+  const url = i => 'https://example.org/' + i + '/' + 'q'.repeat(3000);
+  const links = [999, 0, 1, 2];
+  const text = links.map(i => '[link][' + key(i) + ']').join(' ') + '\n\n' + 'filler\n\n'.repeat(120) +
+    Array.from({length:1000}, (_, i) => '[' + key(i) + ']: ' + url(i) + '\n').join('');
+  const stream = streamIndex({skipHeadings:true});
+  let index;
+  for (let i = 0; i < text.length; i += 16381) index = stream.append(text.slice(i, i+16381), i+16381 >= text.length);
+  assert.equal(index.definitions.size, 1000);
+  for (const [key, range] of index.definitions) {
+    assert.equal(typeof key, 'number');
+    assert.deepEqual(Object.keys(range), ['offset', 'length']);
+    assert.equal(text[range.offset], '[');
+    assert.equal(text[range.offset + range.length], '\n');
+  }
+  const page = index.pages[0], raw = text.slice(page.from, page.to);
+  const {ranges} = pageInput(page, raw, index.definitions);
+  assert.equal(ranges.length, 4);
+  let calls = 0, units = 0, reading = false;
+  const lines = await readDefinitions(ranges, async (offset, length) => {
+    assert.equal(reading, false);
+    reading = true;
+    calls++;
+    units += length;
+    await Promise.resolve();
+    reading = false;
+    return text.slice(offset, offset + length);
+  });
+  assert.equal(calls, 2);
+  assert.ok(units < 16 * 1024);
+  const input = pageInput(page, raw, index.definitions, lines);
+  const html = await renderMarkdown(input.text);
+  for (const i of links) assert.ok(html.includes('href="' + url(i) + '"'));
+  assert.equal(html.includes(url(3)), false);
+  await assert.rejects(readDefinitions(ranges, () => 'short'), DefinitionError);
+  assert.throws(() => pageInput(page, raw, index.definitions, []), DefinitionError);
+});
+
+test('the exact per-page reference budget is accepted and excess definitions fail explicitly', async () => {
+  const length = maxDefinitionChars / 8 - 2;
+  const definitions = Array.from({length:9}, (_, i) => ('[r' + i + ']: https://example.org/').padEnd(length, 'x')).join('\n');
+  const refs = Array.from({length:8}, (_, i) => '[test][r' + i + ']').join(' ') + ' [test][r0]';
+  const text = refs + '\n\n' + 'filler\n\n'.repeat(100) + definitions;
+  const index = indexMarkdown(text), page = index.pages[0], raw = text.slice(page.from, page.to);
+  const {ranges} = pageInput(page, raw, index.definitions);
+  assert.equal(ranges.length, 8);
+  let calls = 0, units = 0;
+  const lines = await readDefinitions(ranges, (offset, count) => {
+    assert.ok(count <= 32 * 1024);
+    calls++;
+    units += count;
+    return text.slice(offset, offset + count);
+  });
+  assert.equal(calls, 4);
+  assert.ok(units <= maxDefinitionChars);
+  assert.equal(pageInput(page, raw, index.definitions, lines).text.length, raw.length + maxDefinitionChars);
+  assert.throws(() => pageInput(page, raw + '[more][r8]', index.definitions), DefinitionError);
+  assert.throws(() => pageInput(page, '[r0]'.repeat(300), index.definitions), /link expansion/);
+});
+
+test('a single definition can cross several source reads without becoming visible or losing Unicode', async () => {
+  const start = '[target][ref]\n\n' + 'paragraph\n\n'.repeat(120);
+  const line = '[REF]: https://example.org/' + 'a'.repeat(31000) + '💡' + 'b'.repeat(17000);
+  const stream = streamIndex();
+  stream.append(start + line.slice(0, line.indexOf('💡') + 1));
+  const text = start + line + '\n';
+  const index = stream.append(line.slice(line.indexOf('💡') + 1) + '\n', true);
+  assert.deepEqual(index, indexMarkdown(text));
+  assert.ok(index.pages.filter(p => p.from >= start.length).every(p => p.hidden));
+  const page = index.pages[0], raw = text.slice(page.from, page.to);
+  const {ranges} = pageInput(page, raw, index.definitions);
+  const lines = await readDefinitions(ranges, (offset, length) => text.slice(offset, offset + length));
+  assert.deepEqual(lines, [line]);
+  assert.ok(pageInput(page, raw, index.definitions, lines).text.endsWith(line));
+
+  const oversized = streamIndex();
+  oversized.append(start + '[ref]: https://example.org/' + 'x'.repeat(maxDefinitionChars));
+  const large = oversized.append('suffix\n', true);
+  assert.throws(() => pageInput(large.pages[0], raw, large.definitions), DefinitionError);
 });
 
 test('long tables repeat the header for rendering only, and long lines split between code points', async () => {
@@ -59,7 +141,7 @@ test('long tables repeat the header for rendering only, and long lines split bet
   const {pages, definitions} = verify(text);
   assert.ok(pages.length >= 3);
   for (const p of pages.slice(1)) {
-    const input = pageInput(p, text.slice(p.from, p.to), definitions);
+    const input = pageInput(p, text.slice(p.from, p.to), definitions, text);
     assert.ok(input.text.startsWith(header));
     assert.equal(input.offset, -header.length);
     assert.match(await renderMarkdown(input.text), /<table/);
@@ -77,7 +159,7 @@ test('comments, scripts and raw HTML never activate Markdown across page boundar
       '[private]: https://example.invalid/\n' + 'muted\n\n'.repeat(90);
     const text = '# Before\n\n' + open + '\n' + body + close + ' tail\n\n# After';
     const {pages, headings, definitions} = verify(text);
-    const inputs = pages.map(p => pageInput(p, text.slice(p.from, p.to), definitions));
+    const inputs = pages.map(p => pageInput(p, text.slice(p.from, p.to), definitions, text));
     assert.deepEqual(headings.map(h => h.title), ['Before','After']);
     assert.equal(definitions.size, 0);
     if (hidden) assert.ok(!inputs.some(p => p.text.includes('Nonvisible')));
@@ -97,7 +179,7 @@ test('list and quote fences spanning pages keep their Markdown examples inert', 
     const {pages, headings, definitions} = verify(text);
     assert.deepEqual(headings.map(h => h.title), ['Real']);
     for (const page of pages) {
-      const input = pageInput(page, text.slice(page.from, page.to), definitions);
+      const input = pageInput(page, text.slice(page.from, page.to), definitions, text);
       if (!input.literal) assert.doesNotMatch(await renderMarkdown(input.text), /<img/);
     }
   }
@@ -146,6 +228,25 @@ test('local preview edits match a complete index, including headings and later r
   assert.deepEqual(index.headings.map(h => h.title), ['中间😀', 'Last']);
 });
 
+test('long-label collisions resolve against exact source after an offset-changing patch', async () => {
+  const label = '示例'.repeat(30), first = label + 'a~', second = label + 'b_';
+  const text = '[target][' + second + ']\n\n' + 'plain text\n\n'.repeat(500) +
+    '[' + first + ']: https://example.org/wrong\n[' + second + ']: https://example.org/right\n';
+  const index = indexMarkdown(text);
+  assert.equal(index.definitions.size, 1);
+  const edited = tryPatch(index, text, [[index.pages[2].from, 0, '新😀']]);
+  assert.ok(edited.patch);
+  applyPagePatch(index, edited.patch);
+  assert.deepEqual(index, indexMarkdown(edited.text));
+  const page = index.pages[0], raw = edited.text.slice(page.from, page.to);
+  const {ranges} = pageInput(page, raw, index.definitions);
+  assert.equal(ranges.length, 2);
+  const lines = await readDefinitions(ranges, (offset, length) => edited.text.slice(offset, offset + length));
+  const input = pageInput(page, raw, index.definitions, lines);
+  assert.doesNotMatch(input.text, /wrong/);
+  assert.match(await renderMarkdown(input.text), /href="https:\/\/example.org\/right"/);
+});
+
 test('edits spanning pages, changing boundaries or touching contextual syntax request a stream rebuild', () => {
   const text = 'line\n'.repeat(1200);
   const index = indexMarkdown(text), page = index.pages[2];
@@ -186,9 +287,9 @@ test('a patch invalidates only the edited page and shifts later visible search o
 });
 
 test('a worker patch needs the exact preceding index, even after skipped preview requests', async () => {
-  const text = 'body\n'.repeat(2000) + '# Tail';
+  const text = '[site][doc]\n\n' + 'body\n'.repeat(2000) + '# Tail\n\n[doc]: https://example.org/';
   const index = indexMarkdown(text);
-  const {plan, raw, patch} = tryPatch(index, text, [[4000, 4, '更新了']]);
+  const {plan, raw, patch, text:edited} = tryPatch(index, text, [[4013, 4, '更新了']]);
   assert.ok(patch);
   const original = globalThis.self;
   let answer;
@@ -205,6 +306,14 @@ test('a worker patch needs the exact preceding index, even after skipped preview
     assert.deepEqual(await request({type:'patch', id:8, base:4, plan, raw}), {type:'patch', id:8, patch});
     assert.equal((await request({type:'patch', id:9, base:4, plan, raw})).type, 'resync');
     assert.equal((await request({type:'patch', id:10, base:8, plan, raw:raw.slice(1)})).type, 'resync');
+    const message = {type:'page', id:8, number:0, raw:edited.slice(0, index.pages[0].to)};
+    const {type, ranges} = await request(message);
+    assert.equal(type, 'definitions');
+    assert.equal(ranges[0].offset, edited.indexOf('[doc]:'));
+    const references = await readDefinitions(ranges, (offset, length) => edited.slice(offset, offset + length));
+    assert.match((await request({...message, references})).html, /href="https:\/\/example.org\//);
+    await request({type:'document', id:12, text, large:true});
+    assert.match((await request({type:'page', id:12, number:0})).html, /href="https:\/\/example.org\//);
   } finally {
     if (original === undefined) delete globalThis.self;
     else globalThis.self = original;
