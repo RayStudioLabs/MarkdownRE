@@ -111,7 +111,47 @@ test('the exact per-page reference budget is accepted and excess definitions fai
   assert.ok(units <= maxDefinitionChars);
   assert.equal(pageInput(page, raw, index.definitions, lines).text.length, raw.length + maxDefinitionChars);
   assert.throws(() => pageInput(page, raw + '[more][r8]', index.definitions), DefinitionError);
-  assert.throws(() => pageInput(page, '[r0]'.repeat(300), index.definitions), /link expansion/);
+  assert.throws(() => pageInput(page, '[r0] '.repeat(300), index.definitions), /link expansion/);
+});
+
+test('a definition-like paragraph is neither hidden nor appended to another page', async () => {
+  const prefix = '[target][see]\n\n' + 'paragraph\n\n'.repeat(100);
+  for (const size of [5000, 25000]) {
+    const url = 'https://example.test/' + 'a'.repeat(size);
+    for (const body of ['[see]: ' + url + '(', '[see]: ' + url + ')', '[  ]: ' + url,
+      'prior paragraph\n[see]: ' + url]) {
+      const text = prefix + body;
+      const {pages, definitions} = verify(text);
+      assert.equal(definitions.size, 0);
+      const inputs = pages.map(p => pageInput(p, text.slice(p.from, p.to), definitions, text));
+      assert.equal(inputs.map(p => p.text).join(''), text);
+      assert.doesNotMatch(await renderMarkdown(inputs[0].text), /href=/);
+    }
+    for (const before of ['', '# Title\n', '[other]: https://other.test/\n', '~~~\ncode\n~~~\n']) {
+      const text = prefix + before + '[see]: ' + url + '(abc)';
+      const {pages, definitions} = verify(text);
+      assert.ok(definitions.has('see'));
+      const input = pageInput(pages[0], text.slice(0, pages[0].to), definitions, text);
+      assert.ok((await renderMarkdown(input.text)).includes(url + '(abc)'));
+    }
+  }
+});
+
+test('inline links, full link captions, escaped brackets and code do not spend the definition budget', async () => {
+  const huge = '[see]: https://unused.test/' + 'x'.repeat(maxDefinitionChars);
+  const text = '[see](https://inline.test/)\n\n`[see]` and \\[see]\n\n~~~\n[see]\n~~~\n\n' +
+    '[see][real] ![see][image] [real][] [real]\n\n' + 'more\n\n'.repeat(120) +
+    '[real]: https://used.test/\n[image]: ./picture.png\n' + huge;
+  const {pages, definitions} = verify(text);
+  const page = pages[0], raw = text.slice(0, page.to);
+  const {ranges} = pageInput(page, raw, definitions);
+  assert.equal(ranges.length, 2);
+  const html = await renderMarkdown(pageInput(page, raw, definitions, text).text);
+  assert.match(html, /href="https:\/\/inline.test\//);
+  assert.equal(html.match(/href="https:\/\/used.test\//g).length, 3);
+  assert.match(html, /<img src="\.\/picture.png"/);
+  assert.doesNotMatch(html, /unused.test/);
+  assert.throws(() => pageInput(page, raw + '\n[see]', definitions), DefinitionError);
 });
 
 test('a single definition can cross several source reads without becoming visible or losing Unicode', async () => {

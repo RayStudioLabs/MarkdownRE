@@ -1,4 +1,8 @@
-import {scanFence, stripQuotes} from './markdown-blocks.js';
+import {unified} from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import {excessiveNesting, scanFence, stripQuotes} from './markdown-blocks.js';
 
 // A cheap structural pass, independent of the Markdown parser. Positions are
 // UTF-16 offsets in LF-normalized source, just like Monaco's change events.
@@ -25,11 +29,54 @@ function headingText(text) {
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/(\*\*|__|~~|`+|\*)(.+?)\1/g, '$2');
 }
 
-const normalizeLabel = label => label.trim().replace(/\s+/g, ' ').toLowerCase();
+// Match mdast identifiers, including Unicode case folding.
+const normalizeLabel = label => label.replace(/[\t\n\r ]+/g, ' ').replace(/^ | $/g, '').toLowerCase().toUpperCase().toLowerCase();
 const definitionStart = /^ {0,3}\[([^\[\]^]{1,999})\]:[ \t]+/;
 const definition = /^ {0,3}\[([^\[\]^]{1,999})\]:[ \t]+(?:<[^<>\n]*>|[^\s<>]+)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*$/;
 export const maxDefinitionChars = 128 * 1024, maxPageMarkup = 4 * 1024 * 1024;
 export class DefinitionError extends Error {}
+
+// Keep ordinary URLs on the cheap line-indexing path. For ambiguous
+// punctuation, let the same Markdown grammar used for rendering decide
+// whether this is a definition before hiding it or copying it elsewhere.
+let referenceParser;
+function parseReferences(text) {
+  referenceParser ||= unified().use(remarkParse).use(remarkGfm).use(remarkMath);
+  return referenceParser.parse(text);
+}
+function validDefinition(line) {
+  const match = definition.exec(line);
+  if (!match || !normalizeLabel(match[1])) return null;
+  if (/^ {0,3}\[[^\\\]]+\]:[ \t]+[^()<>\s\\\x00-\x1f\x7f]+[ \t]*$/.test(line)) return match;
+  try {
+    const {children} = parseReferences(line);
+    return children.length === 1 && children[0].type === 'definition' ? match : null;
+  } catch { return null; }
+}
+
+// Parse one bounded fragment with tiny placeholder destinations. A string
+// like [see] may be code, an inline link or the caption of [see][other].
+// Count only real references before requesting and expanding their URLs.
+function usedReferences(body, definitions) {
+  const candidates = new Map();
+  for (const match of body.matchAll(/\[([^\[\]\n]{1,999})\]/g)) {
+    const label = normalizeLabel(match[1]);
+    if (definitions.has(labelKey(label))) candidates.set(label, match[0]);
+  }
+  if (!candidates.size || excessiveNesting(body)) return [];
+  let prefix = '';
+  for (const token of candidates.values()) prefix += token + ': <>\n';
+  const labels = [];
+  function visit(node) {
+    if ((node.type === 'linkReference' || node.type === 'imageReference') && candidates.has(node.identifier)) {
+      labels.push(node.identifier);
+    }
+    if (node.children) for (const child of node.children) visit(child);
+  }
+  try { visit(parseReferences(prefix + '\n' + body)); }
+  catch { throw new DefinitionError('Cannot read Markdown references'); }
+  return labels;
+}
 
 // Store short identifiers directly. A long label can occupy almost an entire
 // line, so keep only a lookup key and check the actual label after reading.
@@ -47,6 +94,8 @@ export function createPageIndex({skipHeadings = false} = {}) {
   const pages = [], headings = [], definitions = new Map();
   let offset = 0, line = 1, start = 0, first = 1, contextLine = 0;
   let fence, html, table, prefix = '', previous = '', previousStart = 0;
+  // A definition cannot interrupt a paragraph, even across a page break.
+  let canDefine = true;
   function rememberDefinition(label, length) {
     contextLine = line;
     const key = labelKey(normalizeLabel(label)), existing = definitions.get(key);
@@ -116,6 +165,7 @@ export function createPageIndex({skipHeadings = false} = {}) {
         else html.split = true;
       }
       previous = '';
+      canDefine = true;
       offset = to;
       if (to < end) {
         first = line;
@@ -130,9 +180,10 @@ export function createPageIndex({skipHeadings = false} = {}) {
       // A complete definition may itself span several display fragments.
       // Keep it hidden, or mark an oversized candidate so referring pages
       // fail explicitly instead of silently dropping a link.
-      const candidate = !continued && !fence && definitionStart.exec(value);
+      const candidate = canDefine && !continued && !fence && definitionStart.exec(value);
       const oversized = candidate && (more || value.length > maxDefinitionChars);
-      const hidden = candidate && !oversized && definition.test(value);
+      const hidden = candidate && !oversized && validDefinition(value);
+      canDefine = !!hidden || !!closes;
       if (hidden || oversized) rememberDefinition(candidate[1], oversized ? null : value.length);
       // An individual line can be megabytes long. Never send it through a
       // grammar, highlighter or giant DOM text node, even inside a fence.
@@ -148,6 +199,7 @@ export function createPageIndex({skipHeadings = false} = {}) {
       if (closes) fence = null;
       table = null;
     } else if (fence) {
+      canDefine = !!closes;
       if (closes) {
         if (fence.split) splitFence(end, line, offset);
         fence = null;
@@ -157,12 +209,13 @@ export function createPageIndex({skipHeadings = false} = {}) {
       const delimiter = previous.includes('|') && value.includes('|') &&
         /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?$/.test(value.trimEnd());
       const setext = previous.trim() && !table && /^ {0,3}(=+|-+)[ \t]*$/.exec(value);
-      if (delimiter || setext) contextLine = line;
+      const continuation = !canDefine && definitionStart.test(value);
+      if (delimiter || setext || continuation) contextLine = line;
       if (table && (!value.includes('|') || blank || marker || heading)) table = null;
       if (tight || (enough && (marker || heading))) {
         // A delimiter must stay with its header. Continued tables repeat the
         // header in the rendered view only, never in the saved Markdown.
-        if ((delimiter || setext) && previousStart > start && end - previousStart <= maxPageChars) flush(previousStart, line - 2);
+        if ((delimiter || setext || continuation) && previousStart > start && end - previousStart <= maxPageChars) flush(previousStart, line - 2);
         else {
           flush(offset, line - 1);
           if (table && !delimiter) prefix = table;
@@ -176,9 +229,13 @@ export function createPageIndex({skipHeadings = false} = {}) {
         else if (!skipHeadings && setext && !/^ {0,3}(?:#|>|[-+*] |\d+[.)] )/.test(previous)) {
           headings.push({line:line-1, level:setext[1][0] === '=' ? 1 : 2, title:copyText(headingText(previous))});
         }
+        // At a forced split, a line inside a paragraph can look like a
+        // definition to the fragment parser. Keep its text visible there.
+        if (continuation && start === offset) flush(end, line, {literal:true});
         // Record complete, single-line definitions by UTF-16 range only.
-        const def = definition.exec(value);
+        const def = canDefine && validDefinition(value);
         if (def) rememberDefinition(def[1], value.length);
+        canDefine = !!(def || blank || heading || setext || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(value));
         if (enough && blank) flush(end, line);
       }
     }
@@ -349,8 +406,8 @@ export function pageInput(page, raw, definitions, supplied) {
       size += length + 2;
       ranges.push({offset, length});
     }
-    for (const match of body.matchAll(/\[([^\[\]\n]{1,999})\]/g)) {
-      const label = normalizeLabel(match[1]), key = labelKey(label);
+    for (const label of usedReferences(body, definitions)) {
+      const key = labelKey(label);
       const def = definitions.get(key);
       if (!def) continue;
       labels.add(label);
@@ -374,7 +431,7 @@ export function pageInput(page, raw, definitions, supplied) {
     if (ranges.length && supplied == null) return {ranges};
     for (const [i, {offset, length}] of ranges.entries()) {
       const line = typeof supplied === 'string' ? supplied.slice(offset, offset + length) : supplied[i];
-      const match = line?.length === length && !line.includes('\n') && definition.exec(line);
+      const match = line?.length === length && !line.includes('\n') && validDefinition(line);
       if (!match) throw new DefinitionError('Invalid Markdown reference range');
       const label = normalizeLabel(match[1]);
       if (!keys.has(labelKey(label))) throw new DefinitionError('Stale Markdown reference range');
