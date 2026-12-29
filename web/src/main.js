@@ -4,6 +4,9 @@ import {setupFind} from './find.js';
 import {createPreview, printablePreview} from './preview.js';
 import {isLargeDocument, isLargeText} from './document-size.js';
 import {documentSource} from './document-source.js';
+import {firstWindow, PagedEditor} from './paged-editor.js';
+import {EditorWindow} from './editor-rows.js';
+import {pagedInput} from './paged-input.js';
 import {setupOutline} from './outline.js';
 import {themes, normalizeTheme} from './themes.js';
 import {renderIcons} from './icons.js';
@@ -46,11 +49,11 @@ function applyLanguage(value) {
 }
 const initialTheme = normalizeTheme(window.__markdownREInitialTheme);
 const state = {layout:'preview', theme:initialTheme, horizontal:0.5, vertical:0.5, base:'', text:'', source:null, length:0, large:false, outlineOpen:false};
-let editor = null, editorModule = null, editorPromise = null;
+let paged = null, editor = null, editorModule = null, editorPromise = null;
 let changing = false, syncFrame = 0;
 
-// Once Monaco is loaded it owns the live text. Only explicit snapshot
-// requests (save, export, first preview, recovery) need a complete string.
+// A disk document owns the complete text. Its Monaco model is always local
+// and must never be used as the content of a save or a full-text operation.
 const getText = () => {
   if (state.source) throw new Error(t('documentFailed'));
   return editor ? editor.getValue() : state.text;
@@ -76,13 +79,13 @@ const preview = createPreview({
   onError:error => t('renderFailed') + ': ' + error.message
 });
 const find = setupFind({getEditor:() => editor, getLayout:() => state.layout, translate:t,
-  getPages:() => preview.pages, getText, getSource, isLarge:() => state.large});
+  getPages:() => preview.pages, getText, getSource, getPaged:() => paged, isLarge:() => state.large || !!state.source});
 applyLanguage(language);
 
 function updateHistoryButtons() {
   const model = editor?.getModel();
-  $('#undo').disabled = !model?.canUndo();
-  $('#redo').disabled = !model?.canRedo();
+  $('#undo').disabled = paged ? !paged.book.undo.length || !!paged.source.error : !model?.canUndo();
+  $('#redo').disabled = paged ? !paged.book.redo.length || !!paged.source.error : !model?.canRedo();
 }
 function updateHistoryAfterChange() { requestAnimationFrame(updateHistoryButtons); }
 let formatFrame = 0;
@@ -91,7 +94,7 @@ function updateFormatButtons() {
   formatFrame = requestAnimationFrame(() => {
     formatFrame = 0;
     const active = editor && editorModule ? editorModule.getActiveMarkdown(editor) : new Set();
-    const available = !editor || editorModule.canFormatSelection(editor);
+    const available = !editor || ((!paged || (paged.ready && !paged.outside && !paged.window.cuts.length)) && editorModule.canFormatSelection(editor));
     for (const button of document.querySelectorAll('[data-markdown]')) {
       button.disabled = !available;
       const pressed = active.has(button.dataset.markdown);
@@ -115,7 +118,8 @@ for (const command of ['undo', 'redo']) {
   $(`#${command}`).onclick = () => {
     if (!editor) return;
     editor.focus();
-    editor.trigger('toolbar', command, null);
+    if (paged) paged.command(command);
+    else editor.trigger('toolbar', command, null);
     updateHistoryAfterChange();
   };
 }
@@ -185,26 +189,98 @@ function schedulePreviewSync() {
   if (!editor || (state.layout !== 'horizontal' && state.layout !== 'vertical') || syncFrame) return;
   syncFrame = requestAnimationFrame(() => {
     syncFrame = 0;
-    if (!find.ownsPreviewScroll() && editor && (state.layout === 'horizontal' || state.layout === 'vertical')) preview.sync(editor);
+    if (!find.ownsPreviewScroll() && editor && (state.layout === 'horizontal' || state.layout === 'vertical')) preview.sync(editor, paged?.visibleLine);
   });
 }
 $('#preview').addEventListener('load', event => { if (event.target instanceof HTMLImageElement) schedulePreviewSync(); }, true);
 
-async function loadEditorSource() {
-  const source = state.source;
-  if (!source) return;
-  const text = await source.open();
-  if (state.source !== source) return;
-  setSource(text);
-  find.contentChanged();
-  refreshPreview();
+let draftNumber = 0;
+function diskError(error) {
+  const notice = $('#source-failure');
+  notice.hidden = !error;
+  $('#source-message').textContent = error?.message || error || '';
+  $('#source-retry').disabled = !!state.source?.error && !state.source.canRetry;
+  $('#save-file').disabled = !!state.source?.error;
+  editor?.updateOptions({readOnly:!!state.source?.error || !!paged?.busy});
+  if (!error && paged) {
+    paged.reloadAt(paged.head);
+    refreshPreview();
+  }
+}
+$('#source-retry').onclick = () => {
+  if (state.source?.error) {
+    $('#source-retry').disabled = true;
+    state.source.retry();
+  } else {
+    diskError(null);
+    if (!editor && state.layout !== 'preview') ensureEditor().catch(() => {});
+  }
+};
+function makeDraft(text) {
+  const source = documentSource({id:'edit-' + Date.now() + '-' + ++draftNumber, length:text.length, promote:true},
+    bridge, () => t('documentFailed'), diskError);
+  source.book.scan(text,0);
+  state.source = source;
+  state.text = '';
+  $('#preview').dataset.source = 'disk';
+  return source;
+}
+function attach(source) {
+  paged = new PagedEditor(editor, source, editorModule, $('#editor'), {
+    changed(edits) {
+      setSize(source.length, isLargeDocument(source.length, source.book.lines));
+      updateHistoryButtons();
+      updateFormatButtons();
+      find.contentChanged();
+      refreshPreview(edits);
+      schedulePreviewSync();
+      input.focus();
+    },
+    windowChanged() {
+      find.windowChanged();
+      updateFormatButtons();
+      schedulePreviewSync();
+    },
+    failed:diskError, focus:input.focus
+  });
+  return paged;
+}
+function promotePaste(start, end, text) {
+  const original = editor.getValue();
+  const source = makeDraft(original);
+  const page = attach(source);
+  page.window = new EditorWindow(0, source.book.lines - 1, 0, original);
+  page.replace(start,end,text);
+}
+const input = pagedInput({getEditor:() => editor, getPaged:() => paged, bridge,
+  editing:() => state.layout !== 'preview' && !$('#app').inert, promote:promotePaste});
+
+async function prepareEditor() {
+  const module = await import('./editor.js');
+  editorModule = module;
+  for (;;) {
+    if (state.large && !state.source) {
+      // A file below the native byte threshold can still have many lines.
+      makeDraft(state.text).promote();
+      refreshPreview();
+    }
+    const source = state.source;
+    let frame;
+    if (source) {
+      try { frame = await firstWindow(source); }
+      catch (error) { if (source !== state.source) continue; throw error; }
+      if (source !== state.source) continue;
+    }
+    $('#editor').replaceChildren();
+    editor = module.createEditor($('#editor'), themes[state.theme], frame ? frame.window.text : state.text);
+    state.text = '';
+    if (frame) attach(source).mount(frame);
+    return editor;
+  }
 }
 function ensureEditor() {
   if (!editorPromise) {
-    editorPromise = Promise.all([import('./editor.js'), loadEditorSource()]).then(([module]) => {
-      editorModule = module;
-      editor = module.createEditor($('#editor'), themes[state.theme], state.text);
-      state.text = '';
+    editorPromise = prepareEditor().then(() => {
       editor.onDidScrollChange(event => { if (event.scrollTopChanged) { find.editorScrolled(); schedulePreviewSync(); } });
       editor.onDidLayoutChange(schedulePreviewSync);
       editor.onDidChangeCursorSelection(updateFormatButtons);
@@ -215,6 +291,8 @@ function ensureEditor() {
         updateHistoryAfterChange();
         updateFormatButtons();
         if (changing) return;
+        if (paged) { paged.modelChanged(event); return; }
+        if (state.source) return;
         const beforeLength = state.length;
         const length = model.getValueLength();
         setSize(length, isLargeDocument(length, model.getLineCount()));
@@ -234,6 +312,7 @@ function ensureEditor() {
       return editor;
     }).catch(error => {
       editorPromise = null;
+      if (state.source) diskError(error);
       $('#editor').textContent = `${t('loadEditorFailed')}: ${error.message}`;
       throw error;
     });
@@ -246,20 +325,33 @@ function setSize(length, large) {
   if (state.large === large) return;
   state.large = large;
   $('#large-document').hidden = !large;
-  if (editor) editorModule.updateEditorSize(editor, large);
+  if (editor) editorModule.updateEditorSize(editor, large || !!state.source);
+}
+function releaseSource() {
+  paged?.dispose();
+  paged = null;
+  state.source?.close();
+  state.source = null;
+  input.focus();
+  $('#source-failure').hidden = true;
+  $('#save-file').disabled = false;
 }
 function setDiskSource(metadata) {
-  state.source?.close();
-  state.source = documentSource(metadata, bridge, () => t('documentFailed'));
+  releaseSource();
+  if (editor) {
+    editor.dispose();
+    editor = editorPromise = null;
+  }
+  state.source = documentSource(metadata, bridge, () => t('documentFailed'), diskError);
   state.text = '';
   setSize(metadata.length, true);
   $('#preview').dataset.source = 'disk';
 }
 function setSource(text, preserveSelection = false) {
-  state.source?.close();
-  state.source = null;
+  releaseSource();
   delete $('#preview').dataset.source;
   setSize(text.length, isLargeText(text));
+  if (editor) editorModule.updateEditorSize(editor, state.large);
   if (!editor) { state.text = text; return; }
   const selection = preserveSelection && editor.getSelection(), scrollTop = editor.getScrollTop();
   changing = true;
@@ -270,7 +362,7 @@ function setSource(text, preserveSelection = false) {
 }
 function refreshPreview(edits) {
   if (state.layout === 'editor') return;
-  preview.update({length:state.length, large:state.large, edits, immediate:edits === undefined});
+  preview.update({length:state.length, large:state.large || !!state.source, edits, immediate:edits === undefined});
 }
 
 // Wait for the current unsaved editor contents, images, and math fonts before printing.
@@ -363,6 +455,7 @@ function applyLayout(layout) {
     ensureEditor().then(instance => { if (state.layout !== 'preview') { instance.layout(); schedulePreviewSync(); } }).catch(() => {});
   }
   if (editor) editor.layout();
+  input.focus();
   find.layoutChanged();
   schedulePreviewSync();
 }
@@ -398,9 +491,12 @@ splitter.addEventListener('pointermove',event=>{
 splitter.addEventListener('pointerup',()=>bridge('ratios',{horizontal:state.horizontal,vertical:state.vertical}));
 $('#preview').addEventListener('click',event=>{const link=event.target.closest('a');if(link){const href=link.getAttribute('href');if(href && !href.startsWith('#')) {event.preventDefault();bridge('openLink',{href});}}});
 window.receiveNative = (message) => {
-  if (message.type === 'sourceRange' || message.type === 'sourceText') {
+  if (message.type === 'sourceRange' || message.type === 'sourceEdited' || message.type === 'sourceCopied') {
     state.source?.receive(message);
     return;
+  }
+  if ((message.type === 'sourceSaved' || message.type === 'documentBase') && state.source && message.sourceId === state.source.id) {
+    state.source.book.typing = null;
   }
   if(message.type==='tabs') tabs.update(message);
   if(message.type==='tabTarget') tabs.highlight(message.show);
@@ -424,6 +520,7 @@ window.receiveNative = (message) => {
     reloadButton.focus({preventScroll:true});
     if (message.source) {
       setDiskSource(message.source);
+      if (state.layout !== 'preview') ensureEditor().catch(() => {});
       find.contentChanged();
       refreshPreview();
     } else if (typeof message.text === 'string') {
@@ -434,7 +531,10 @@ window.receiveNative = (message) => {
       refreshPreview();
     }
   }
-  if(message.type==='edit' && !$('#app').inert && editor && ['undo','redo'].includes(message.command)) {editor.focus();editor.trigger('native-menu',message.command,null);updateHistoryAfterChange();}
+  if (message.type === 'edit' && !$('#app').inert && ['undo','redo','copy','cut','selectAll'].includes(message.command)) {
+    input.nativeEdit(message.command);
+    updateHistoryAfterChange();
+  }
   if (message.type === 'documentBase') {
     reloadButton.disabled = false;
     if (state.base !== message.base) { state.base = message.base || ''; refreshPreview(); }
@@ -444,7 +544,7 @@ window.receiveNative = (message) => {
   if(message.type==='theme') applyTheme(message.theme);
   if(message.type==='layout' && !$('#app').inert) applyLayout(message.layout);
   if (message.type === 'requestContent') {
-    if (state.source) state.source.snapshot().then(text => bridge('content', {text, action:message.action})).catch(() => {});
+    if (state.source) bridge('content', {sourceId:state.source.id, version:state.source.version, action:message.action});
     else bridge('content', {text:getText(), action:message.action});
   }
   if (message.type === 'requestResync' && !state.source) bridge('changed', {text:getText()});

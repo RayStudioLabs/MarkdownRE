@@ -7,6 +7,19 @@ import {createFormatter} from './formatting-context.js';
 
 self.MonacoEnvironment = {getWorker: () => new EditorWorker()};
 
+export const lineHeight = editor => editor.getOption(monaco.editor.EditorOption.lineHeight);
+
+export function pagedOptions(editor, lineNumbers, count = 0) {
+  editor.updateOptions({
+    lineNumbers:lineNumbers || 'on',
+    lineNumbersMinChars:Math.max(5, String(count).length),
+    folding:!lineNumbers,
+    wordWrap:lineNumbers ? 'off' : 'on',
+    readOnly:false,
+    stickyScroll:{enabled:!lineNumbers}
+  });
+}
+
 export function setEditorTheme(theme) {
   monaco.editor.defineTheme('markdownre-preset', monacoTheme(theme));
   monaco.editor.setTheme('markdownre-preset');

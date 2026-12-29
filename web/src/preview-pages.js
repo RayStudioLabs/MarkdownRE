@@ -184,11 +184,12 @@ export class PreviewPages {
     el.scrollTop = Math.max(0, top - 12);
     this.update();
   }
-  sync(editor) {
+  sync(editor, line) {
     const el = this.element, scroll = editor.getScrollTop();
     const max = editor.getScrollHeight() - editor.getLayoutInfo().height;
     if (scroll <= 0 || max <= 0) el.scrollTop = 0;
     else if (scroll >= max - 1) el.scrollTop = el.scrollHeight;
+    else if (line) this.revealLine(line);
     else {
       const visible = editor.getVisibleRanges()[0];
       if (visible) this.revealLine(visible.startLineNumber);

@@ -23,6 +23,7 @@ class Newlines {
   constructor() {
     this.values = new Uint32Array(1024);
     this.size = 0;
+    this.maxGap = 0;
   }
   add(position) {
     if (this.size === this.values.length || (position > 0xffffffff && this.values.BYTES_PER_ELEMENT === 4)) {
@@ -31,6 +32,7 @@ class Newlines {
       bigger.set(this.values);
       this.values = bigger;
     }
+    this.maxGap = Math.max(this.maxGap, position - (this.size ? this.values[this.size-1] : -1) - 1);
     this.values[this.size++] = position;
   }
   scan(text, start) {
@@ -71,7 +73,10 @@ export class PieceDocument {
     }
     this.scanned += text.length;
     if (this.ready) {
-      if (this.pieces.length > 2) this.breaks.values.subarray(0, this.breaks.size).sort();
+      if (this.pieces.length > 2) {
+        this.breaks.values.subarray(0, this.breaks.size).sort();
+        this.breaks.maxGap = this.length;
+      }
       this.reindex();
     }
   }

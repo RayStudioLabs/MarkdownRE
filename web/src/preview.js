@@ -175,8 +175,8 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
       if (immediate) dispatch();
       else timer = setTimeout(dispatch, large ? 160 : 100);
     },
-    sync(editor) {
-      if (pages) pages.sync(editor);
+    sync(editor, line) {
+      if (pages) pages.sync(editor, line);
       else syncPreviewScroll(editor, element);
     }
   };

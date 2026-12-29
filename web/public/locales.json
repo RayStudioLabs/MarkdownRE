@@ -157,7 +157,8 @@
     "reloadDocument": "Reload from disk",
     "confirmReload": "Discard unsaved changes and reload this document from disk?",
     "largeDocument": "Long document",
-    "largeDocumentHint": "The preview loads as you scroll. Find searches the Markdown source."
+    "largeDocumentHint": "The editor and preview load as you scroll. Find searches the entire Markdown source.",
+    "sourceRetry": "Retry"
   },
   "zh-Hans": {
     "dragTabs": "拖到另一窗口以移动全部标签页",
@@ -317,7 +318,8 @@
     "reloadDocument": "从磁盘刷新",
     "confirmReload": "放弃未保存的修改，重新加载磁盘上的文档吗？",
     "largeDocument": "长文模式",
-    "largeDocumentHint": "预览随滚动加载，查找范围为整篇 Markdown 源文。"
+    "largeDocumentHint": "编辑和预览随滚动分段加载，查找覆盖整篇 Markdown 源文。",
+    "sourceRetry": "重试"
   },
   "zh-Hant": {
     "dragTabs": "拖到另一個視窗以移動所有分頁",
@@ -477,7 +479,8 @@
     "reloadDocument": "從磁碟重新載入",
     "confirmReload": "要放棄未儲存的修改，重新載入磁碟上的文件嗎？",
     "largeDocument": "長文模式",
-    "largeDocumentHint": "預覽隨捲動載入，搜尋範圍為整篇 Markdown 原文。"
+    "largeDocumentHint": "編輯和預覽隨捲動分段載入，搜尋涵蓋整篇 Markdown 原文。",
+    "sourceRetry": "重試"
   },
   "de": {
     "dragTabs": "Alle Tabs in ein anderes Fenster ziehen",
@@ -637,7 +640,8 @@
     "reloadDocument": "Datei neu laden",
     "confirmReload": "Ungespeicherte Änderungen verwerfen und die Datei neu laden?",
     "largeDocument": "Langes Dokument",
-    "largeDocumentHint": "Die Vorschau lädt beim Scrollen. Die Suche durchsucht den Markdown-Quelltext."
+    "largeDocumentHint": "Editor und Vorschau laden beim Scrollen. Die Suche durchsucht den gesamten Markdown-Quelltext.",
+    "sourceRetry": "Wiederholen"
   },
   "fr": {
     "dragTabs": "Faire glisser tous les onglets vers une autre fenêtre",
@@ -797,7 +801,8 @@
     "reloadDocument": "Recharger le fichier",
     "confirmReload": "Abandonner les modifications non enregistrées et recharger le fichier ?",
     "largeDocument": "Document long",
-    "largeDocumentHint": "L’aperçu se charge au fil du défilement. La recherche porte sur le texte source Markdown."
+    "largeDocumentHint": "L’éditeur et l’aperçu chargent le texte au défilement. La recherche couvre tout le code source Markdown.",
+    "sourceRetry": "Réessayer"
   },
   "es": {
     "dragTabs": "Arrastra todas las pestañas a otra ventana",
@@ -957,7 +962,8 @@
     "reloadDocument": "Volver a cargar el archivo",
     "confirmReload": "¿Descartar los cambios sin guardar y volver a cargar el archivo?",
     "largeDocument": "Documento largo",
-    "largeDocumentHint": "La vista previa se carga al desplazarse. La búsqueda se realiza en el código fuente Markdown."
+    "largeDocumentHint": "El editor y la vista previa cargan el texto al desplazarte. La búsqueda abarca todo el código Markdown.",
+    "sourceRetry": "Reintentar"
   },
   "ja": {
     "dragTabs": "すべてのタブを別のウインドウにドラッグ",
@@ -1117,7 +1123,8 @@
     "reloadDocument": "ディスクから再読み込み",
     "confirmReload": "未保存の変更を破棄して、ディスクから書類を再読み込みしますか？",
     "largeDocument": "長文モード",
-    "largeDocumentHint": "スクロールに合わせてプレビューを読み込みます。検索対象は Markdown の全文です。"
+    "largeDocumentHint": "編集画面とプレビューはスクロールに合わせて読み込みます。検索対象は Markdown の全文です。",
+    "sourceRetry": "再試行"
   },
   "ko": {
     "dragTabs": "모든 탭을 다른 창으로 드래그",
@@ -1277,7 +1284,8 @@
     "reloadDocument": "디스크에서 다시 불러오기",
     "confirmReload": "저장하지 않은 변경 사항을 버리고 디스크에서 문서를 다시 불러올까요?",
     "largeDocument": "긴 문서",
-    "largeDocumentHint": "스크롤할 때 미리보기를 불러옵니다. Markdown 원문 전체를 검색합니다."
+    "largeDocumentHint": "편집기와 미리보기는 스크롤에 따라 로드됩니다. 검색은 Markdown 원문 전체에서 수행됩니다.",
+    "sourceRetry": "다시 시도"
   },
   "pt-BR": {
     "dragTabs": "Arraste todas as abas para outra janela",
@@ -1437,7 +1445,8 @@
     "reloadDocument": "Recarregar do disco",
     "confirmReload": "Descartar as alterações não salvas e recarregar o documento do disco?",
     "largeDocument": "Documento longo",
-    "largeDocumentHint": "A prévia é carregada durante a rolagem. A busca é feita no texto-fonte Markdown."
+    "largeDocumentHint": "O editor e a prévia carregam o texto durante a rolagem. A pesquisa abrange todo o texto Markdown.",
+    "sourceRetry": "Tentar novamente"
   },
   "it": {
     "dragTabs": "Trascina tutte le schede in un’altra finestra",
@@ -1597,6 +1606,7 @@
     "reloadDocument": "Ricarica dal disco",
     "confirmReload": "Scartare le modifiche non salvate e ricaricare il documento dal disco?",
     "largeDocument": "Documento lungo",
-    "largeDocumentHint": "L’anteprima si carica durante lo scorrimento. La ricerca viene eseguita nel sorgente Markdown."
+    "largeDocumentHint": "L’editor e l’anteprima caricano il testo durante lo scorrimento. La ricerca include tutto il sorgente Markdown.",
+    "sourceRetry": "Riprova"
   }
 }
