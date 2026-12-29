@@ -199,3 +199,36 @@ try check(split.snapshot.selection(start:limit-1, length:6) == "🚀\n\n😀")
 try split.save(to: input, replacing: split.revision)
 try check(Data(contentsOf: input) == bigEndian(prefix + "🚀\r\n\r\n😀"))
 try check(!fm.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix("markdownre.") })
+
+// Staging cannot change the version, expose partial text or overwrite a
+// held snapshot. A stale cancel and a rejected commit leave retry available.
+let stagedCache = try DocumentCache(promoting:"A😀B", savedText:nil, id:"staging", format:format, revision:nil)
+let stageRequest: [String: Any] = ["sourceId":"staging", "version":0, "token":7, "offset":0, "text":"😀\n"]
+let held = stagedCache.snapshot
+try stagedCache.stage(stageRequest)
+try check(!stagedCache.isEdited && stagedCache.version == 0 && stagedCache.tail == 4 && stagedCache.materialize() == "A😀B")
+let nextChunk = stageRequest.merging(["offset":3] as [String: Any]) { _, new in new }
+let wrongChunks: [[String: Any]] = [
+    ["sourceId":"other"], ["token":8], ["token":true], ["offset":0], ["offset":4], ["version":1],
+    ["text":""], ["text":"\r"], ["text":String(repeating:"x",count:65537)],
+    ["text":NSString(characters:[0xdc00], length:1)], ["text":NSString(characters:[0xd800], length:1)]
+]
+for item in wrongChunks { rejected { try stagedCache.stage(nextChunk.merging(item) { _, new in new }) } }
+stagedCache.abort(stageRequest)
+try stagedCache.stage(stageRequest.merging(["token":8]) { _, new in new })
+stagedCache.abort(stageRequest)
+try stagedCache.stage(nextChunk.merging(["token":8, "text":"末"]) { _, new in new })
+let publish = change(stagedCache, "", [0,1,4,4,3,1], 6).merging(["staged":8,"stagedLength":4]) { _, new in new }
+let invalidManifests: [[String: Any]] = [
+    ["staged":7], ["stagedLength":5], ["append":"?"], ["pieces":[4,1], "length":1],
+    ["pieces":[5,1], "length":1], ["pieces":[4,5], "length":5]
+]
+for wrong in invalidManifests {
+    rejected { try stagedCache.edit(publish.merging(wrong) { _, new in new }) }
+    try check(!stagedCache.isEdited && stagedCache.tail == 4 && stagedCache.materialize() == "A😀B")
+}
+try stagedCache.edit(publish)
+try check(stagedCache.version == 1 && stagedCache.tail == 8 && stagedCache.materialize() == "A😀\n末B")
+try check(held.read(start:0, length:4) == "A😀B")
+try stagedCache.edit(change(stagedCache, "", [0,4], 4))
+try check(!stagedCache.isEdited && stagedCache.materialize() == "A😀B")

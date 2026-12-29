@@ -58,6 +58,7 @@ function memoryFile() {
       const start = position % chunkBytes;
       return {bytesRead:page.copy(bytes, offset, start, start + length)};
     },
+    async truncate(length) { pages.length = Math.ceil(length / chunkBytes); },
     async close() { pages.length = 0; }
   };
 }
@@ -94,22 +95,22 @@ async function checkBoundaries(file, positions, previous) {
   }
 }
 
-async function validateEdit(file, current, {version, tail, append, pieces, length}) {
+async function validateEdit(file, current, {version, tail, append, pieces, length}, staged = 0) {
   if (!Number.isSafeInteger(version) || version !== current.version + 1 || tail !== current.tail ||
       typeof append !== 'string' || append.includes('\r') || !append.isWellFormed() ||
-      tail > maxUnits - append.length || !Number.isSafeInteger(length) || length < 0 || length > maxUnits ||
+      tail > maxUnits - append.length - staged || !Number.isSafeInteger(length) || length < 0 || length > maxUnits ||
       !Array.isArray(pieces) || pieces.length % 2) throw invalid();
   const next = [], offsets = new Set();
   function boundary(position) {
-    if (position > tail) {
+    if (position > tail + staged) {
       if (lowSurrogate(append.charCodeAt(position - tail))) throw invalid();
-    } else if (position && position < tail) offsets.add(position);
+    } else if (position && position !== tail && position < tail + staged) offsets.add(position);
   }
   let total = 0;
   for (let i = 0; i < pieces.length; i += 2) {
     const start = pieces[i], count = pieces[i + 1];
     if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(count) || count < 1 ||
-        count > tail + append.length - start || count > length - total) throw invalid();
+        count > tail + staged + append.length - start || count > length - total) throw invalid();
     boundary(start);
     boundary(start + count);
     total += count;
@@ -119,7 +120,7 @@ async function validateEdit(file, current, {version, tail, append, pieces, lengt
   }
   if (total !== length) throw invalid();
   await checkBoundaries(file, offsets, current.pieces);
-  return new DocumentSnapshot(file, version, tail + append.length, length, next);
+  return new DocumentSnapshot(file, version, tail + staged + append.length, length, next);
 }
 
 // A save holds only an immutable piece map. Later appends cannot alter its
@@ -195,6 +196,7 @@ class DocumentSource {
   #current;
   #saved;
   #dirty = false;
+  #staged;
   constructor(file, length, id = randomUUID()) {
     this.#file = file;
     this.id = id;
@@ -223,11 +225,33 @@ class DocumentSource {
     this.#saved = snapshot?.pieces;
     this.#updateDirty();
   }
+  // Staged bytes are outside every published snapshot, including snapshots
+  // held by a save in progress. Only the final edit advances the physical tail.
+  async stage({sourceId, version, token, offset, text}) {
+    if (sourceId !== this.id || version !== this.version || !Number.isSafeInteger(token) || token < 1 ||
+        (this.#staged && this.#staged.token !== token) || offset !== (this.#staged?.length ?? 0) ||
+        typeof text !== 'string' || !text || text.length > chunkBytes / 2 || text.includes('\r') ||
+        !text.isWellFormed() || this.#current.tail + offset > maxUnits - text.length) throw invalid();
+    this.#staged ??= {token, length:0};
+    await appendText(this.#file, this.#current.tail + offset, text);
+    this.#staged.length += text.length;
+  }
+  async abort({sourceId, token}) {
+    if (sourceId !== this.id || !this.#staged || token !== this.#staged.token) return;
+    this.#staged = undefined;
+    await this.#file.truncate(2 * this.#current.tail);
+  }
   // Called only from the document's serial mutation queue.
   async edit(message) {
     if (message.sourceId !== this.id) throw invalid();
-    const next = await validateEdit(this.#file, this.#current, message);
+    const {staged, stagedLength} = message;
+    if (staged !== undefined || stagedLength !== undefined) {
+      if (!this.#staged || !stagedLength || staged !== this.#staged.token ||
+          stagedLength !== this.#staged.length || message.append !== '') throw invalid();
+    } else if (this.#staged) throw invalid();
+    const next = await validateEdit(this.#file, this.#current, message, stagedLength);
     await appendText(this.#file, this.#current.tail, message.append);
+    this.#staged = undefined;
     this.#current = next;
     this.#updateDirty();
   }
@@ -340,6 +364,15 @@ class DocumentSession {
       if (!this.source || this.source.id !== sourceId) throw invalid();
       return this.source.snapshot(version);
     });
+  }
+  stageSource(message) {
+    return this.#enqueue(() => {
+      if (this.#failure || !this.source) throw this.#failure || invalid();
+      return this.source.stage(message);
+    });
+  }
+  abortSource(message) {
+    return this.#enqueue(() => this.source?.abort(message));
   }
   editSource(message, directory = os.tmpdir()) {
     this.revision++;

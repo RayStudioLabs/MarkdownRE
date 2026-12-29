@@ -215,3 +215,47 @@ test('fragmented reads match a direct string model through repeated random edits
   }
   assert.equal(await doc.source.text(), expected.join(''));
 });
+
+test('staging is private, ordered and reversible, even after a malformed final manifest', async t => {
+  for (const memory of [false, true]) {
+    const {dir, doc} = await fixture(t, 'A😀B');
+    const initial = edit(1, 4, '', [0,4], {promote:true});
+    const promotion = doc.editSource(initial, memory ? path.join(dir, 'missing') : dir);
+    const chunk = {sourceId, version:1, token:42, offset:0, text:'😀\n'};
+    const first = doc.stageSource(chunk);
+    await Promise.all([first, promotion]);
+    const previous = await doc.capture({sourceId, version:1});
+    assert.equal(await previous.state.text(), 'A😀B');
+    assert.equal(doc.dirty, false);
+    for (const wrong of [
+      {offset:0}, {offset:4}, {version:2}, {token:7}, {sourceId:'other'}, {text:'\r'},
+      {text:''}, {text:'\udfff'}, {text:'\ud800'}, {text:'x'.repeat(65537)}
+    ]) await assert.rejects(doc.stageSource({...chunk, offset:3, ...wrong}));
+    assert.equal(doc.rejectedEdit, null);
+    await doc.abortSource({sourceId:'other', token:42});
+    await doc.abortSource({sourceId, token:43});
+    await doc.stageSource({...chunk, offset:3, text:'z'.repeat(65536)});
+    await doc.abortSource(chunk);
+    await doc.stageSource({...chunk, token:43});
+    await doc.abortSource(chunk); // a late abort must not cancel the next edit
+    await doc.stageSource({...chunk, token:43, offset:3, text:'末'});
+    const publish = edit(2, 4, '', [0,1,4,4,3,1], {staged:43,stagedLength:4});
+    for (const wrong of [
+      {append:'?'}, {staged:42}, {stagedLength:3}, {stagedLength:6},
+      {pieces:[5,1],length:1}, {pieces:[4,1],length:1}, {pieces:[4,5],length:5}
+    ]) {
+      await assert.rejects(doc.editSource({...publish, ...wrong}));
+      assert.equal(doc.source.version, 1);
+      assert.equal(await doc.source.text(), 'A😀B');
+      await assert.rejects(doc.capture({sourceId, version:1}));
+    }
+    await doc.editSource(publish);
+    assert.equal(await doc.source.text(), 'A😀\n末B');
+    assert.equal(await previous.state.text(), 'A😀B');
+    assert.equal(doc.source.describe().tail, 8);
+    assert.ok(doc.dirty);
+    await doc.editSource(edit(3, 8, '', [0,4]));
+    assert.equal(doc.dirty, false);
+    assert.deepEqual(await fs.readdir(dir), []);
+  }
+});

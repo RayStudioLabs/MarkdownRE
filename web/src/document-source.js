@@ -3,13 +3,14 @@ import {PieceDocument} from './piece-document.js';
 // No paths cross this bridge. All positions are logical LF-normalized UTF-16
 // offsets except the physical pairs and append position in editSource.
 export const readSize = 256 * 1024;
+export const writeSize = 64 * 1024;
 let nextRequest = 0;
 
 export function documentSource(metadata, bridge, failed, onFailure = () => {}) {
   const {id} = metadata;
   const book = new PieceDocument(metadata);
   const pending = new Map(), writes = new Map(), reads = new Map();
-  let closed = false, indexTask, fenceTask, error, promote = !!metadata.promote;
+  let closed = false, indexTask, fenceTask, error, active, promote = !!metadata.promote;
   function request(type, data) {
     if (closed || error) return Promise.reject(new Error(error || failed()));
     return new Promise((resolve, reject) => {
@@ -69,8 +70,48 @@ export function documentSource(metadata, bridge, failed, onFailure = () => {}) {
       onFailure(null);
     } else if (error) onFailure(error);
   }
+  function begin(changes) {
+    if (closed || error) throw new Error(error || failed());
+    active?.abort();
+    if (promote) send(book.install(book.state(0)));
+    const draft = book.stage(changes);
+    const token = ++nextRequest;
+    let inFlight = false;
+    const check = () => {
+      if (active !== session || closed || error || inFlight) throw new Error(error || failed());
+    };
+    const session = {
+      async append(text) {
+        check();
+        if (!text) return;
+        if (typeof text !== 'string' || text.length > writeSize || text.includes('\r') ||
+            /[\uDC00-\uDFFF]/.test(text[0]) || /[\uD800-\uDBFF]/.test(text.at(-1))) throw new Error(failed());
+        inFlight = true;
+        try {
+          await request('stageSource', {token, offset:draft.length, text});
+          draft.append(text);
+        } finally { inFlight = false; }
+      },
+      commit() {
+        check();
+        const {change, cursor} = draft.commit();
+        active = null;
+        if (draft.length) Object.assign(change, {staged:token, stagedLength:draft.length});
+        send(change);
+        return {cursor, length:draft.length};
+      },
+      abort() {
+        if (active !== session) return;
+        active = null;
+        draft.abort();
+        bridge('abortSource', {sourceId:id, token});
+      }
+    };
+    active = session;
+    return session;
+  }
   return {
-    id, book,
+    id, book, begin,
     get length() { return book.length; },
     get version() { return book.version; },
     get error() { return error; },
@@ -107,27 +148,18 @@ export function documentSource(metadata, bridge, failed, onFailure = () => {}) {
     },
     change(changes, options) {
       if (closed || error) throw new Error(error || failed());
+      active?.abort();
       send(book.change(changes, options));
     },
     history(direction) {
       if (closed || error) return;
+      active?.abort();
       const result = book.history(direction);
       if (!result) return;
       send(result.change);
       return result.cursor;
     },
     copy(start, length) { return request('copySource', {start, length}); },
-    async snapshot() {
-      // Only explicit full-document exports need a contiguous source string.
-      const version = book.version, pieces = [];
-      for (let start = 0; start < book.length;) {
-        const text = await read(start, Math.min(readSize, book.length - start));
-        if (version !== book.version || closed) throw new Error(failed());
-        pieces.push(text);
-        start += text.length;
-      }
-      return pieces.join('');
-    },
     receive(message) {
       if (closed || message.sourceId !== id) return;
       if (message.type === 'sourceEdited') { writeResult(message); return; }
@@ -137,9 +169,10 @@ export function documentSource(metadata, bridge, failed, onFailure = () => {}) {
       clearTimeout(item.timer);
       if (message.error || item.version !== book.version) {
         item.reject(new Error(message.error || failed()));
-      } else if (item.type === 'copySource' && message.type === 'sourceCopied') {
+      } else if ((item.type === 'copySource' && message.type === 'sourceCopied') ||
+                 (item.type === 'stageSource' && message.type === 'sourceStaged')) {
         item.resolve();
-      } else {
+      } else if (item.type === 'readSource' && message.type === 'sourceRange') {
         const text = message.text;
         if (typeof text !== 'string' || !text || (text.length !== item.length && text.length !== item.length - 1)) {
           item.reject(new Error(failed()));
@@ -147,9 +180,10 @@ export function documentSource(metadata, bridge, failed, onFailure = () => {}) {
         }
         if (item.start === book.scanned && !book.ready) book.scan(text, item.start);
         item.resolve(text);
-      }
+      } else item.reject(new Error(failed()));
     },
     close() {
+      active?.abort();
       closed = true;
       for (const item of pending.values()) {
         clearTimeout(item.timer);

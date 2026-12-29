@@ -1,4 +1,30 @@
 import {isLargeText, isLargeDocument} from './document-size.js';
+import {writeSize} from './document-source.js';
+
+// ClipboardEvent supplies a single string. Keep just this reference and
+// normalize one chunk at a time, including CRLF and astral characters at cuts.
+export function* pasteChunks(raw) {
+  for (let start = 0; start < raw.length;) {
+    let end = Math.min(raw.length, start + writeSize);
+    if (end < raw.length && ((raw[end - 1] === '\r' && raw[end] === '\n') ||
+        /[\uD800-\uDBFF]/.test(raw[end - 1]))) end--;
+    yield {text:raw.slice(start, end).replace(/\r\n?/g, '\n'), end};
+    start = end;
+  }
+}
+
+function pasteRanges(editor, page) {
+  if (page?.outside) {
+    const [start, end] = page.selection;
+    return [{rangeOffset:start, rangeLength:end - start}];
+  }
+  const model = editor.getModel();
+  const offset = p => page ? page.global(p) : model.getOffsetAt(p);
+  return editor.getSelections().map((selection, index) => {
+    const start = offset(selection.getStartPosition()), end = offset(selection.getEndPosition());
+    return {rangeOffset:start, rangeLength:end - start, index};
+  }).sort((a, b) => b.rangeOffset - a.rangeOffset);
+}
 
 // Leave ordinary pastes to Monaco. For multiple cursors, spread one input
 // line per selection when their counts match, otherwise paste at each cursor.
@@ -31,7 +57,48 @@ export function pasteEdits(model, selections, page, text) {
 export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
   const container = document.getElementById('editor');
   const targetsEditor = event => editing() && container.contains(event.target);
-  let lastFocus;
+  const progress = document.getElementById('paste-progress');
+  const error = document.getElementById('paste-error');
+  let lastFocus, pending, errorTimer;
+  function track(task) {
+    pending = task;
+    const clear = () => { if (pending === task) pending = null; };
+    task.then(clear, () => {
+      if (pending !== task) return;
+      clear();
+      error.hidden = false;
+      clearTimeout(errorTimer);
+      errorTimer = setTimeout(() => { error.hidden = true; }, 8000);
+    });
+  }
+  // Preserve command order across an asynchronous paste, including a
+  // second paste or an immediate Undo followed by Save.
+  function afterPaste(action, failed = () => {}) {
+    if (pending) pending.then(action, failed);
+    else action();
+  }
+  function enqueue(action) {
+    if (!pending) return false;
+    const page = getPaged();
+    track(pending.then(() => {
+      if (page === getPaged() && !page?.disposed) return action();
+    }));
+    return true;
+  }
+  async function transfer(editor, page, raw) {
+    const changes = pasteRanges(editor, page);
+    page ||= promote().promote();
+    const timer = setTimeout(() => { progress.hidden = false; }, 180);
+    const meter = progress.querySelector('progress');
+    meter.max = raw.length;
+    meter.value = 0;
+    try {
+      await page.pasteChunks(changes, pasteChunks(raw), end => { meter.value = end; });
+    } finally {
+      clearTimeout(timer);
+      progress.hidden = true;
+    }
+  }
   function focus() {
     const paged = getPaged();
     if (!paged) { lastFocus = null; return; }
@@ -48,11 +115,30 @@ export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
   document.addEventListener('focusout', () => queueMicrotask(focus));
   const prevent = event => { event.preventDefault(); event.stopImmediatePropagation(); };
   document.addEventListener('keydown', event => {
-    if (targetsEditor(event) && getPaged()?.keydown(event)) prevent(event);
+    if (!targetsEditor(event)) return;
+    if (pending && !event.isComposing) {
+      const command = event.metaKey || event.ctrlKey;
+      if (command && ['z','y'].includes(event.key.toLowerCase())) {
+        const undo = event.key.toLowerCase() === 'z' && !event.shiftKey;
+        enqueue(() => getPaged().command(undo ? 'undo' : 'redo'));
+        return prevent(event);
+      }
+      if (!command && !event.altKey && (event.key.length === 1 || event.key === 'Enter')) {
+        const text = event.key === 'Enter' ? '\n' : event.key;
+        enqueue(() => getEditor().trigger('keyboard','type',{text}));
+        return prevent(event);
+      }
+    }
+    if (getPaged()?.keydown(event)) prevent(event);
   }, true);
   for (const type of ['beforeinput','compositionstart']) document.addEventListener(type, event => {
     if (!targetsEditor(event)) return;
     const page = getPaged();
+    if (pending && event.inputType === 'insertText' && event.data) {
+      const text = event.data;
+      enqueue(() => getEditor().trigger('keyboard','type',{text}));
+      return prevent(event);
+    }
     page?.restoreCaret();
     if (page && event.inputType === 'insertText') {
       page.inserting = true;
@@ -65,10 +151,18 @@ export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
   document.addEventListener('paste', event => {
     const editor = getEditor();
     if (!editor || !targetsEditor(event) || !event.clipboardData) return;
-    const text = event.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n');
-    if (!text) return;
+    const raw = event.clipboardData.getData('text/plain');
+    if (!raw) return;
+    error.hidden = true;
+    if (enqueue(() => transfer(editor, getPaged(), raw))) return prevent(event);
     const page = getPaged();
     if (page && !page.ready) { prevent(event); return; }
+    if (raw.length > writeSize) {
+      prevent(event);
+      track(transfer(editor, page, raw));
+      return;
+    }
+    const text = raw.replace(/\r\n?/g, '\n');
     const changes = pasteEdits(editor.getModel(), editor.getSelections(), page, text);
     if (!changes) return;
     prevent(event);
@@ -80,7 +174,9 @@ export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
     const typing = document.activeElement?.closest('#find-panel');
     if (editor && !typing && (command === 'undo' || command === 'redo')) {
       editor.focus();
-      if (paged) paged.command(command);
+      if (paged) {
+        if (!enqueue(() => paged.command(command))) paged.command(command);
+      }
       else editor.trigger('native-menu',command,null);
       return;
     }
@@ -96,5 +192,5 @@ export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
     if (window.desktopBridge) bridge('nativeEdit', {command});
     else document.execCommand(command);
   }
-  return {focus, nativeEdit};
+  return {focus, nativeEdit, enqueue, afterPaste, settled:() => pending || Promise.resolve()};
 }

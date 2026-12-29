@@ -1,7 +1,8 @@
 import {setupTabs} from './tabs.js';
 import {loadTranslations, resolveLanguage, translate} from './i18n.js';
 import {setupFind} from './find.js';
-import {createPreview, printablePreview} from './preview.js';
+import {createPreview} from './preview.js';
+import {setupPDFExport} from './print-export.js';
 import {isLargeDocument, isLargeText} from './document-size.js';
 import {documentSource} from './document-source.js';
 import {firstWindow, PagedEditor} from './paged-editor.js';
@@ -59,7 +60,6 @@ const getText = () => {
   return editor ? editor.getValue() : state.text;
 };
 const getSource = () => state.source;
-const snapshot = () => state.source ? state.source.snapshot() : getText();
 function getRange(start, end) {
   if (!editor) return state.text.slice(start, end);
   const model = editor.getModel();
@@ -79,7 +79,7 @@ const preview = createPreview({
   onError:error => t('renderFailed') + ': ' + error.message
 });
 const find = setupFind({getEditor:() => editor, getLayout:() => state.layout, translate:t,
-  getPages:() => preview.pages, getText, getSource, getPaged:() => paged, isLarge:() => state.large || !!state.source});
+  getPages:() => preview.pages, getText, getSource, promote:() => promoteEditor().promote(), getPaged:() => paged, isLarge:() => state.large || !!state.source});
 applyLanguage(language);
 
 function updateHistoryButtons() {
@@ -111,20 +111,25 @@ reloadButton.onclick = () => {
   // and disk read are pending. Native messages still reach this window.
   $('#app').inert = true;
   reloadButton.disabled = true;
-  bridge('reloadDocument', {previewOnly:state.layout === 'preview' && !editorPromise});
+  input.afterPaste(() => bridge('reloadDocument', {previewOnly:state.layout === 'preview' && !editorPromise}), () => {
+    $('#app').inert = false;
+    reloadButton.disabled = false;
+  });
 };
 function splitTyping() {
   if (state.source) state.source.book.typing = null;
 }
 $('#save-file').onclick = () => {
   splitTyping();
-  bridge('saveDocument');
+  input.afterPaste(() => bridge('saveDocument'));
 };
 for (const command of ['undo', 'redo']) {
   $(`#${command}`).onclick = () => {
     if (!editor) return;
     editor.focus();
-    if (paged) paged.command(command);
+    if (paged) {
+      if (!input.enqueue(() => paged.command(command))) paged.command(command);
+    }
     else editor.trigger('toolbar', command, null);
     updateHistoryAfterChange();
   };
@@ -401,82 +406,17 @@ function refreshPreview(edits) {
   preview.update({length:state.length, large:state.large || !!state.source, edits, immediate:edits === undefined});
 }
 
-// Wait for the current unsaved editor contents, images, and math fonts before printing.
-window.preparePDFExport = async (forPrint = false) => {
-  const content = await printablePreview(await snapshot(), state.large, state.base);
-  await Promise.all(Array.from(content.querySelectorAll('img'), image => {
-    if (image.complete) return Promise.resolve();
-    return new Promise(resolve => {
-      image.addEventListener('load', resolve, {once:true});
-      image.addEventListener('error', resolve, {once:true});
-      setTimeout(resolve, 10000);
-    });
-  }));
-  if (document.fonts?.ready) await document.fonts.ready;
-  if (forPrint) {
-    document.querySelector('#pdf-export-root')?.remove();
-    const root = document.createElement('div');
-    root.id = 'pdf-export-root';
-    const preview = $('#preview').cloneNode(false);
-    root.appendChild(preview);
-    const stack = [{level: 0, node: preview}];
-    for (const child of content.childNodes) {
-      const copy = child.cloneNode(true);
-      if (copy.nodeType === Node.ELEMENT_NODE && /^H[1-6]$/.test(copy.tagName)) {
-        const level = Number(copy.tagName[1]);
-        while (stack.length > 1 && stack.at(-1).level >= level) stack.pop();
-        const section = document.createElement('section');
-        section.className = 'pdf-section';
-        stack.at(-1).node.appendChild(section);
-        stack.push({level, node: section});
-      }
-      stack.at(-1).node.appendChild(copy);
-    }
-    // Treat a parent heading, its introduction and its first subsection as
-    // one opening unit when it fits, rather than leaving the parent isolated.
-    for (const section of Array.from(preview.querySelectorAll('.pdf-section')).reverse()) {
-      const firstNested = Array.from(section.children).find(child => child.classList.contains('pdf-section'));
-      if (!firstNested) continue;
-      const intro = document.createElement('div');
-      intro.className = 'pdf-section-intro';
-      section.insertBefore(intro, section.firstChild);
-      while (intro.nextSibling && intro.nextSibling !== firstNested) intro.appendChild(intro.nextSibling);
-      intro.lastElementChild?.classList.add('pdf-keep-next');
-      intro.appendChild(firstNested);
-    }
-    // Measure at the A4 printable width. Oversized sections must remain
-    // splittable, otherwise Chromium can ignore keep-together rules inside.
-    root.style.cssText = 'display:block;position:fixed;left:-10000px;top:0;width:calc(210mm - 1.34in)';
-    preview.style.cssText = 'padding:0;overflow:visible;height:auto';
-    document.body.appendChild(root);
-    await Promise.all(Array.from(root.querySelectorAll('img'), image => image.complete ? Promise.resolve() :
-      Promise.race([new Promise(resolve => { image.addEventListener('load', resolve, {once:true}); image.addEventListener('error', resolve, {once:true}); }), new Promise(resolve => setTimeout(resolve, 10000))])));
-    const measure = document.createElement('div');
-    measure.style.height = 'calc(297mm - 1.34in)';
-    root.appendChild(measure);
-    const pageHeight = measure.getBoundingClientRect().height;
-    measure.remove();
-    for (const block of root.querySelectorAll('.pdf-section, .pdf-section-intro')) {
-      block.classList.toggle('pdf-large', block.getBoundingClientRect().height > pageHeight);
-    }
-    root.removeAttribute('style');
-    preview.removeAttribute('style');
-  }
-  const links = Array.from(document.querySelectorAll('link[rel="stylesheet"]'), link => `<link rel="stylesheet" href="${link.href}">`).join('');
-  return `<!doctype html><html><head><meta charset="utf-8">${links}<style>
-    :root { color-scheme: light; --background:#fff; --foreground:#222; --surface:#f2f2f2; --accent:#1769aa; --border:#aaa;
-      --syntax-green:#286b32; --syntax-cyan:#087c83; --syntax-blue:#2358a3; --syntax-yellow:#805e00; --syntax-orange:#a14909; --syntax-red:#aa2525; }
-    html, body { height:auto; margin:0; background:#fff; color:#222; }
-    #preview { display:block; height:auto; overflow:visible; padding:0; }
-    #preview pre { white-space:pre-wrap; overflow-wrap:anywhere; }
-  </style></head><body><main id="preview">${content.innerHTML}</main></body></html>`;
-};
-window.finishPDFExport = () => document.querySelector('#pdf-export-root')?.remove();
+setupPDFExport({getSource, getText, getBase:() => state.base, isLarge:() => state.large || !!state.source,
+  settled:input.settled});
 
 function applyLayout(layout) {
   const previous = state.layout;
   state.layout=layout;
-  if (previous !== layout && !window.desktopBridge) bridge('editorActive', {active:layout !== 'preview'});
+  if (previous !== layout && !window.desktopBridge) {
+    const report = () => bridge('editorActive', {active:state.layout !== 'preview'});
+    if (layout === 'preview') input.afterPaste(report, report);
+    else report();
+  }
   if (layout === 'editor' && previous !== 'editor') {
     preview.hide();
     outline.rebuild(null);
@@ -528,7 +468,7 @@ splitter.addEventListener('pointermove',event=>{
 splitter.addEventListener('pointerup',()=>bridge('ratios',{horizontal:state.horizontal,vertical:state.vertical}));
 $('#preview').addEventListener('click',event=>{const link=event.target.closest('a');if(link){const href=link.getAttribute('href');if(href && !href.startsWith('#')) {event.preventDefault();bridge('openLink',{href});}}});
 window.receiveNative = (message) => {
-  if (message.type === 'sourceRange' || message.type === 'sourceEdited' || message.type === 'sourceCopied') {
+  if (message.type === 'sourceRange' || message.type === 'sourceEdited' || message.type === 'sourceStaged' || message.type === 'sourceCopied') {
     state.source?.receive(message);
     return;
   }
@@ -583,9 +523,12 @@ window.receiveNative = (message) => {
   if(message.type==='theme') applyTheme(message.theme);
   if(message.type==='layout' && !$('#app').inert) applyLayout(message.layout);
   if (message.type === 'requestContent') {
-    splitTyping();
-    if (state.source) bridge('content', {sourceId:state.source.id, version:state.source.version, action:message.action});
-    else bridge('content', {text:getText(), action:message.action});
+    const {action} = message;
+    input.afterPaste(() => {
+      splitTyping();
+      if (state.source) bridge('content', {sourceId:state.source.id, version:state.source.version, action});
+      else bridge('content', {text:getText(), action});
+    }, () => bridge('content', {failed:true, action}));
   }
   if (message.type === 'requestResync' && !state.source) bridge('changed', {text:getText()});
 };

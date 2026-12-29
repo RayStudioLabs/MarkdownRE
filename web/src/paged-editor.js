@@ -279,7 +279,7 @@ export class PagedEditor {
     }
   }
   async reveal(start, end, current = () => true, anchor = start) {
-    if (this.disposed || !current()) return null;
+    if (this.disposed || this.pasting || !current()) return null;
     const row = this.rows.row(start), top = this.center(start);
     if (!this.window?.covers(start, end) || this.busy) {
       const area = this.rows.plan(row);
@@ -392,7 +392,61 @@ export class PagedEditor {
       const text = supplied.text.slice(start, end).split('').join('');
       this.apply(this.rows.project(area, text), top);
     } else {
-      void this.load(area, top);
+      return this.load(area, top);
+    }
+  }
+  // The first staged edit may promote a small Monaco buffer. Keep its
+  // original selection usable if the transfer is cancelled or fails.
+  promote() {
+    const original = this.window.text;
+    const selection = this.editor.getSelection();
+    this.anchor = this.model.getOffsetAt(selection.getSelectionStart());
+    this.head = this.model.getOffsetAt(selection.getPosition());
+    this.source.promote();
+    this.rows = new EditorRows(this.book);
+    this.reloadAt(this.head, {start:0, text:original});
+    this.focus();
+    return this;
+  }
+  beginReplace(start, end) {
+    if (this.pasting) throw new Error('Paste in progress');
+    return this.beginInsert([{rangeOffset:start, rangeLength:end - start}]);
+  }
+  beginInsert(changes) {
+    const transaction = this.source.begin(changes);
+    return {
+      append:transaction.append,
+      abort:transaction.abort,
+      commit:async () => {
+        if (this.disposed) throw new Error('Editor closed');
+        const {cursor, length} = transaction.commit();
+        this.request++;
+        this.rows = new EditorRows(this.book);
+        this.anchor = this.head = cursor;
+        const loaded = this.reloadAt(cursor);
+        this.changed(null);
+        await loaded;
+        return length;
+      }
+    };
+  }
+  async pasteChunks(changes, chunks, progress) {
+    const transaction = this.beginInsert(changes);
+    this.pasting = true;
+    this.request++;
+    this.loading(true);
+    try {
+      for (const {text, end} of chunks) {
+        await transaction.append(text);
+        progress(end);
+      }
+      await transaction.commit();
+    } catch (error) {
+      transaction.abort();
+      throw error;
+    } finally {
+      this.pasting = false;
+      if (!this.disposed && !this.readFailed) this.loading(false);
     }
   }
   paste(edits) {
@@ -409,7 +463,7 @@ export class PagedEditor {
     return true;
   }
   replace(start, end, text, cursor) {
-    if (this.disposed || this.source.error || !this.book.ready) return false;
+    if (this.disposed || this.pasting || this.source.error || !this.book.ready) return false;
     text = normalized(text);
     cursor ??= start + text.length;
     const edit = {rangeOffset:start, rangeLength:end - start, text};

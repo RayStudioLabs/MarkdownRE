@@ -138,15 +138,86 @@ export class PieceDocument {
   state(cursor) {
     return {pieces:this.pieces, length:this.length, cursor};
   }
-  install(next, append = '') {
+  install(next, append = '', stagedLength = 0) {
     const tail = this.tail;
     if (append) this.breaks.scan(append, tail);
-    this.tail += append.length;
+    this.tail += append.length + stagedLength;
     this.pieces = next.pieces;
     this.scanned = this.length = next.length;
     this.version++;
     this.reindex();
     return {version:this.version, tail, append, pieces:this.pieces, length:this.length};
+  }
+  // Positions for the uncommitted suffix are appended directly to the line
+  // index. No current piece can reference them, and abort is just a rewind.
+  // A multi-cursor paste shares the suffix or refers to individual input rows.
+  stage(changes) {
+    if (!this.ready || !changes.length) throw new Error('Document index not ready');
+    const first = changes.at(-1);
+    let cursor = 0;
+    for (let i = changes.length - 1; i >= 0; i--) {
+      const {rangeOffset:start, rangeLength:size} = changes[i];
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(size) || start < cursor || size < 0 ||
+          start + size > this.length) throw new RangeError('Invalid edit');
+      cursor = start + size;
+    }
+    const entire = changes.length === 1 && !first.rangeOffset && first.rangeLength === this.length;
+    const fences = entire ? new FenceIndex() : null;
+    const {breaks, tail, version} = this;
+    const base = breaks.size, long = breaks.longLines.length;
+    let length = 0, possible = false, finished = false;
+    const check = () => {
+      if (finished || version !== this.version) throw new Error('Stale edit');
+    };
+    return {
+      get length() { return length; },
+      append: text => {
+        check();
+        breaks.scan(text, tail + length);
+        length += text.length;
+        if (entire) fences.scan(text, false);
+        else possible ||= /[\x60~$]/.test(text);
+      },
+      abort: () => {
+        if (finished || version !== this.version) return;
+        finished = true;
+        breaks.size = base;
+        breaks.longLines.length = long;
+      },
+      commit: () => {
+        check();
+        const count = breaks.size - base;
+        const trailing = count && breaks.values[breaks.size - 1] === tail + length - 1;
+        const spread = changes.length > 1 && count + (trailing ? 0 : 1) === changes.length;
+        const pieces = [];
+        let from = 0, delta = 0, after;
+        for (let i = changes.length - 1; i >= 0; i--) {
+          const {rangeOffset:start, rangeLength:size, index = changes.length - 1 - i} = changes[i];
+          const a = spread && index ? breaks.values[base + index - 1] + 1 : tail;
+          const b = spread && index < count ? breaks.values[base + index] : tail + length;
+          this.appendRange(pieces, from, start);
+          pushPair(pieces, a, b - a);
+          from = start + size;
+          delta += b - a - size;
+          after ??= start + (b - a);
+        }
+        this.appendRange(pieces, from, this.length);
+        const line = this.lineAt(first.rangeOffset);
+        if (entire) {
+          fences.scan('', true);
+          // Undo may restore delimiters from the previous version.
+          fences.possible ||= this.fences.possible;
+          this.fences = fences;
+        } else {
+          this.fences.invalidate(line);
+          this.fences.possible ||= possible;
+        }
+        const next = {pieces, length:this.length + delta, cursor:after};
+        this.record(next, line, first.rangeOffset + first.rangeLength, null);
+        finished = true;
+        return {change:this.install(next, '', length), cursor:after};
+      }
+    };
   }
   // Changes use the same pre-edit coordinates, in descending order, including
   // multiple insertions at one offset. Serialize only newly inserted units.
@@ -185,12 +256,16 @@ export class PieceDocument {
     }
     const kind = group === 'composition' ? group : group && changes.length === 1 && !first.text.includes('\n') &&
       (added > 0 && added <= 4 ? 'type' : !added && first.rangeLength <= 2 ? 'erase' : null);
+    this.record(next, line, before, kind, now, first.rangeLength);
+    return this.install(next, append);
+  }
+  record(next, line, before, kind, now, removed) {
     const previous = this.undo.at(-1);
     // The first keystroke may replace a selection. Start a new group there,
     // then keep adjacent keys (or updates of the same IME composition) in it.
     const merged = kind && this.typing?.kind === kind && (kind === 'composition' ||
       (now - this.typing.time < 750 && previous?.after.cursor === before &&
-        (kind !== 'type' || !first.rangeLength)));
+        (kind !== 'type' || !removed)));
     if (merged) {
       this.historyCost -= previous.cost;
       previous.after = next;
@@ -206,7 +281,6 @@ export class PieceDocument {
     while (this.undo.length > 1 && (this.historyCost > 500000 || this.undo.length > 1000)) {
       this.historyCost -= this.undo.shift().cost;
     }
-    return this.install(next, append);
   }
   history(direction) {
     const undo = direction === 'undo';

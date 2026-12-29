@@ -264,7 +264,9 @@ button { color: inherit; cursor: pointer; }
 @keyframes preview-progress { to { transform: translateX(-400%); } }
 @media (prefers-reduced-motion: reduce) { #preview[aria-busy=true]::after { animation: none; } }
 
-#source-limit:not([hidden]) { padding: 7px 12px; background: var(--surface); color: var(--foreground); }
+#paste-progress progress { vertical-align: middle; accent-color: var(--accent); }
+#paste-error:not([hidden]) { padding: 7px 12px; background: var(--surface); color: var(--syntax-red); }
+#paste-progress:not([hidden]), #source-limit:not([hidden]) { padding: 7px 12px; background: var(--surface); color: var(--foreground); }
 #source-failure:not([hidden]) { display: flex; align-items: center; gap: 12px; padding: 7px 12px; background: var(--surface); color: var(--syntax-red); }
 #source-retry { color: var(--foreground); border: 1px solid var(--border); padding: 3px 10px; background: var(--background); border-radius: 4px; }
 #editor[aria-busy=true] { cursor: progress; }

@@ -131,6 +131,7 @@ final class DocumentCache {
     private(set) var tail: Int
     private(set) var snapshot: Snapshot
     private var saved: Snapshot
+    private var staged: (token: Int, length: Int)?
     var length: Int { snapshot.length }
     var isEdited: Bool { snapshot.file !== saved.file || snapshot.pieces != saved.pieces }
     var metadata: [String: Any] {
@@ -337,6 +338,27 @@ final class DocumentCache {
         return unit
     }
 
+    // This suffix belongs to a single edit. The public tail, piece table,
+    // saved snapshot and version remain unchanged until its final manifest.
+    func stage(_ message: [String: Any]) throws {
+        guard message["sourceId"] as? String == id, Self.integer(message["version"]) == version,
+              let token = Self.integer(message["token"]), token > 0,
+              staged == nil || staged?.token == token, let offset = Self.integer(message["offset"]),
+              offset == (staged?.length ?? 0), let text = message["text"] as? NSString,
+              text.length > 0, text.length <= 65536, text.length <= Self.maxInteger - tail - offset
+        else { throw CocoaError(.fileReadCorruptFile) }
+        staged = (token, offset)
+        try Self.append(text, to: snapshot.file, at: tail + offset)
+        staged = (token, offset + text.length)
+    }
+
+    func abort(_ message: [String: Any]) {
+        guard message["sourceId"] as? String == id, let current = staged,
+              Self.integer(message["token"]) == current.token else { return }
+        staged = nil
+        _ = ftruncate(snapshot.file.fileDescriptor, off_t(tail * 2))
+    }
+
     func edit(_ message: [String: Any]) throws {
         guard message["sourceId"] as? String == id, Self.integer(message["version"]) == version + 1,
               Self.integer(message["tail"]) == tail, let length = Self.integer(message["length"]),
@@ -344,7 +366,13 @@ final class DocumentCache {
               let ranges = message["pieces"] as? [NSNumber], ranges.count.isMultiple(of: 2) else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        let end = tail + text.length
+        if let current = staged {
+            guard text.length == 0, current.length > 0, Self.integer(message["staged"]) == current.token,
+                  Self.integer(message["stagedLength"]) == current.length else { throw CocoaError(.fileReadCorruptFile) }
+        } else if message["staged"] != nil || message["stagedLength"] != nil {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let end = tail + (staged?.length ?? text.length)
         var pieces: [Piece] = []
         var total = 0
         // Existing boundaries have already passed validation. Only a cut at
@@ -377,11 +405,12 @@ final class DocumentCache {
             }
             guard total == length else { throw CocoaError(.fileReadCorruptFile) }
         } catch {
-            if end != tail { _ = ftruncate(file.fileDescriptor, off_t(tail * 2)) }
+            if staged == nil && end != tail { _ = ftruncate(file.fileDescriptor, off_t(tail * 2)) }
             throw error
         }
         snapshot = Snapshot(file: file, length: length, pieces: pieces)
         tail = end
+        staged = nil
         version += 1
     }
 

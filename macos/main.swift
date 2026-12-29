@@ -524,7 +524,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private var editorActive = false
     private var commandPending = false
     private var changedAfterCheckpoint = false
-    private var checkpoint: (token: String, reply: (Bool) -> Void)?
+    private var checkpoint: (token: String, timer: Timer, reply: (Bool) -> Void)?
     private var reloading = false
     private var changedDuringReload = false
     var text: String {
@@ -778,6 +778,18 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         }
     }
 
+    private func stageSource(_ message: [String: Any]) {
+        guard let id = message["sourceId"] as? String, let request = DocumentCache.integer(message["request"]) else { return }
+        var reply: [String: Any] = ["type":"sourceStaged", "sourceId":id, "request":request]
+        do {
+            guard let cache = source, !reloading, rejectedEdit == nil else { throw CocoaError(.fileReadCorruptFile) }
+            try cache.stage(message)
+            // Save and quit use an inactivity deadline, not a total paste limit.
+            checkpoint?.timer.fireDate = Date(timeIntervalSinceNow: 15)
+        } catch { reply["error"] = error.localizedDescription }
+        send(reply)
+    }
+
     // Apply in bridge order. No subsequent save, reload or close can race
     // ahead of a paste, even when both commands came from the same JS task.
     private func editSource(_ message: [String: Any]) {
@@ -846,6 +858,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         case "content":
             guard let check = checkpoint, data["action"] as? String == check.token else { return }
             checkpoint = nil
+            if data["failed"] as? Bool == true { check.reply(false); return }
             if let failed = rejectedEdit {
                 // confirmClose still allows an explicit discard. checkSync
                 // blocks saving until the rejected writes have been retried.
@@ -858,6 +871,8 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
         case "readSource": readSource(data)
         case "copySource": copySource(data)
+        case "stageSource": stageSource(data)
+        case "abortSource": source?.abort(data)
         case "editSource": editSource(data)
         case "sourceFocus":
             guard let cache = source, cache.id == data["sourceId"] as? String else { return }
@@ -967,7 +982,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         RunLoop.main.add(timer, forMode: .common)
         RunLoop.main.add(timer, forMode: .modalPanel)
         for doc in editors {
-            doc.checkpoint = (token, { matched in
+            doc.checkpoint = (token, timer, { matched in
                 guard matched else { finish(failed:doc); return }
                 waiting.remove(doc.id)
                 if waiting.isEmpty { finish(failed:nil) }
@@ -1064,6 +1079,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     func dispose() {
         showRequested = false
         ready = false
+        pdfExporter?.cancel()
         source = nil
         rejectedEdit = nil
         copyRequest = nil

@@ -93,6 +93,18 @@ async function copySource(doc, {sourceId, request, start, length, version}) {
   if (documents.has(doc.id)) send(doc, reply);
 }
 
+async function stageSource(doc, message) {
+  const {sourceId, request} = message;
+  if (typeof sourceId !== 'string' || !Number.isSafeInteger(request)) return;
+  const reply = {type:'sourceStaged', sourceId, request};
+  try {
+    await doc.stageSource(message);
+    // A large paste can outlast the save timeout while still making progress.
+    for (const pending of doc.requests.values()) pending.timer.refresh();
+  } catch (error) { reply.error = localizedError(error); }
+  if (documents.has(doc.id)) send(doc, reply);
+}
+
 async function editSource(doc, message) {
   const {sourceId, version} = message;
   const reply = {type:'sourceEdited', sourceId, version};
@@ -139,11 +151,12 @@ function snapshot(doc) {
       doc.requests.delete(action);
       reject(new Error(t('editorUnresponsive')));
     }, 10000);
-    doc.requests.set(action, message => {
+    doc.requests.set(action, {timer, reply(message) {
       clearTimeout(timer);
       doc.requests.delete(action);
-      resolve(doc.capture(message));
-    });
+      if (message.failed) reject(new Error(t('pasteFailed')));
+      else resolve(doc.capture(message));
+    }});
     send(doc, {type:'requestContent', action});
   });
 }
@@ -435,12 +448,14 @@ async function start(){
       }
       case 'readSource':void readSource(doc, message);break;
       case 'copySource':void copySource(doc, message);break;
+      case 'stageSource':void stageSource(doc, message);break;
+      case 'abortSource':void doc.abortSource(message).catch(() => {});break;
       case 'editSource':void editSource(doc, message);break;
       case 'nativeEdit':
         if (doc.win.active === doc && editCommands.has(message.command)) doc.view.webContents[message.command]();
         break;
       case 'changed':void documentChanged(doc,message);break;
-      case 'content':doc.requests.get(message.action)?.(message);break;
+      case 'content':doc.requests.get(message.action)?.reply(message);break;
       case 'openDocument':if(doc.win.active===doc)void chooseOpen(doc.win);break;
       case 'reloadDocument':void reloadDocument(doc);break;
       case 'saveDocument':void save(doc);break;
