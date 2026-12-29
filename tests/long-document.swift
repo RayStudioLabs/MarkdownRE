@@ -242,3 +242,33 @@ guard try Data(contentsOf:commandURL) == bom + Data(edited.utf8) else { fail("Ca
 queued.window.performClose(nil)
 waitFor("asynchronous close") { !queued.ready && queued.source == nil }
 print("PASS queued native Save and Close, cancelled close, menu focus and disk cache release")
+
+// Exercise native Cmd+V's byte supplier, using only a synthetic pasteboard
+// value. The renderer receives each normalized chunk only after the host has
+// written it. A save issued before the first chunk must include the final one.
+let nativeURL = file.deletingLastPathComponent().appendingPathComponent("native-paste.md")
+try bom.write(to:nativeURL)
+let native = try DocumentWindow(server:server, url:nativeURL)
+waitFor("native paste startup") { native.ready && native.loadingView.isHidden }
+native.send(["type":"layout", "layout":"editor"])
+waitFor("native paste focus") {
+    evaluate(native, """
+        const input = document.querySelector('.monaco-editor textarea');
+        input?.focus();
+        return !!input;
+        """) && native.handlesEdit("paste")
+}
+guard !native.beginPaste(Data("small".utf8)), !native.handlesEdit("undo") else { fail("Ordinary editing should stay native") }
+let rawPaste = String(repeating:"a", count:65531) + "\r\n" + String(repeating:"粘贴😀\r文\n", count:50000)
+let normalizedPaste = String(repeating:"a", count:65531) + "\n" + String(repeating:"粘贴😀\n文\n", count:50000)
+guard native.beginPaste(Data(rawPaste.utf8)) else { fail("Native transfer did not start") }
+native.requestSave()
+waitFor("native Cmd+V followed by save") { native.source?.length == normalizedPaste.utf16.count && !native.isEdited }
+guard try Data(contentsOf:nativeURL) == bom + Data(normalizedPaste.utf8) else { fail("Native paste changed bytes") }
+native.send(["type":"edit", "command":"undo"])
+waitFor("native paste single undo") { native.source?.length == 0 && native.isEdited }
+native.send(["type":"edit", "command":"redo"])
+waitFor("native paste redo") { native.source?.length == normalizedPaste.utf16.count && !native.isEdited }
+native.window.performClose(nil)
+waitFor("native paste disposal") { !native.ready && native.source == nil }
+print("PASS native menu paste streamed UTF-8, mixed endings, immediate save, one-step undo and redo")

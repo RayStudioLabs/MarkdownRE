@@ -232,3 +232,23 @@ try check(stagedCache.version == 1 && stagedCache.tail == 8 && stagedCache.mater
 try check(held.read(start:0, length:4) == "A😀B")
 try stagedCache.edit(change(stagedCache, "", [0,4], 4))
 try check(!stagedCache.isEdited && stagedCache.materialize() == "A😀B")
+
+// Pasteboard data may contain mixed line endings and UTF-8 sequences cut at
+// any byte. File-mode validation above must still reject mixed file endings.
+for splitPoint in 0..<8 {
+    let head = String(repeating:"x", count:65532-splitPoint)
+    let sample = head + "\r\n😀\u{feff}\r文\n" + String(repeating:"中😀\r\n", count:12000)
+    let payload = Data(("xx"+sample).utf8).dropFirst(2)
+    let clipboard = ClipboardPaste(payload)
+    rejected { _ = try clipboard.next(at:1) }
+    var expected = ""
+    while clipboard.offset < clipboard.count {
+        let block = try clipboard.next(at:clipboard.offset)
+        try check(block.utf16.count <= 65536 && !block.isEmpty)
+        expected += block
+    }
+    try check(expected.utf8.elementsEqual((head + "\n😀\u{feff}\n文\n" + String(repeating:"中😀\n",count:12000)).utf8))
+    rejected { _ = try clipboard.next(at:clipboard.count) }
+}
+let malformedPaste = ClipboardPaste(Data([0xF0,0x9F,0x98]))
+rejected { _ = try malformedPaste.next(at:0) }

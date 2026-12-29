@@ -510,6 +510,7 @@ window.receiveNative = (message) => {
       refreshPreview();
     }
   }
+  if (message.type === 'pasteSource') input.nativePaste(message);
   if (message.type === 'edit' && !$('#app').inert && ['undo','redo','copy','cut','selectAll'].includes(message.command)) {
     input.nativeEdit(message.command);
     updateHistoryAfterChange();

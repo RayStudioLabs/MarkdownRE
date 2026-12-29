@@ -93,16 +93,40 @@ export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
     meter.max = raw.length;
     meter.value = 0;
     try {
-      await page.pasteChunks(changes, pasteChunks(raw), end => { meter.value = end; });
+      await page.pasteChunks(changes, async transaction => {
+        if (typeof raw === 'string') {
+          for (const {text, end} of pasteChunks(raw)) {
+            await transaction.append(text);
+            meter.value = end;
+          }
+        } else {
+          // Native paste already wrote the block. Only its index needs to
+          // be built here, without a second trip back across the bridge.
+          for (let start = 0; start < raw.length;) {
+            start = await transaction.pull(raw.pasteId, start);
+            meter.value = start;
+          }
+        }
+      });
     } finally {
       clearTimeout(timer);
       progress.hidden = true;
     }
   }
+  function nativePaste({pasteId, length}) {
+    const editor = getEditor();
+    // A token is issued by the app for a single explicit paste action.
+    const release = () => bridge('endPaste', {pasteId});
+    if (!editor || !editing() || !container.contains(document.activeElement)) return release();
+    error.hidden = true;
+    const action = () => transfer(editor, getPaged(), {pasteId, length}).finally(release);
+    if (!enqueue(action)) track(action());
+    else pending.catch(release);
+  }
   function focus() {
     const paged = getPaged();
-    if (!paged) { lastFocus = null; return; }
-    const sourceId = paged.source.id;
+    if (!paged && window.desktopBridge) { lastFocus = null; return; }
+    const sourceId = paged?.source.id || '';
     const focused = editing() && container.contains(document.activeElement);
     const history = focused || (editing() && !!document.activeElement?.closest('#toolbar'));
     const key = [sourceId, focused, history].join('/');
@@ -192,5 +216,5 @@ export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
     if (window.desktopBridge) bridge('nativeEdit', {command});
     else document.execCommand(command);
   }
-  return {focus, nativeEdit, enqueue, afterPaste, settled:() => pending || Promise.resolve()};
+  return {focus, nativePaste, nativeEdit, enqueue, afterPaste, settled:() => pending || Promise.resolve()};
 }

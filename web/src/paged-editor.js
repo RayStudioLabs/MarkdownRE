@@ -416,6 +416,7 @@ export class PagedEditor {
     const transaction = this.source.begin(changes);
     return {
       append:transaction.append,
+      pull:transaction.pull,
       abort:transaction.abort,
       commit:async () => {
         if (this.disposed) throw new Error('Editor closed');
@@ -430,16 +431,13 @@ export class PagedEditor {
       }
     };
   }
-  async pasteChunks(changes, chunks, progress) {
+  async pasteChunks(changes, transfer) {
     const transaction = this.beginInsert(changes);
     this.pasting = true;
     this.request++;
     this.loading(true);
     try {
-      for (const {text, end} of chunks) {
-        await transaction.append(text);
-        progress(end);
-      }
+      await transfer(transaction);
       await transaction.commit();
     } catch (error) {
       transaction.abort();

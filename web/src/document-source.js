@@ -92,6 +92,17 @@ export function documentSource(metadata, bridge, failed, onFailure = () => {}) {
           draft.append(text);
         } finally { inFlight = false; }
       },
+      async pull(pasteId, start) {
+        check();
+        inFlight = true;
+        try {
+          const {text, end} = await request('stageSource', {token, offset:draft.length, pasteId, start});
+          if (!Number.isSafeInteger(end) || end <= start || typeof text !== 'string' ||
+              !text.length || text.length > writeSize || text.includes('\r')) throw new Error(failed());
+          draft.append(text);
+          return end;
+        } finally { inFlight = false; }
+      },
       commit() {
         check();
         const {change, cursor} = draft.commit();
@@ -169,8 +180,9 @@ export function documentSource(metadata, bridge, failed, onFailure = () => {}) {
       clearTimeout(item.timer);
       if (message.error || item.version !== book.version) {
         item.reject(new Error(message.error || failed()));
-      } else if ((item.type === 'copySource' && message.type === 'sourceCopied') ||
-                 (item.type === 'stageSource' && message.type === 'sourceStaged')) {
+      } else if (item.type === 'stageSource' && message.type === 'sourceStaged') {
+        item.resolve(message);
+      } else if (item.type === 'copySource' && message.type === 'sourceCopied') {
         item.resolve();
       } else if (item.type === 'readSource' && message.type === 'sourceRange') {
         const text = message.text;

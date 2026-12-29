@@ -48,7 +48,7 @@ struct DocumentDecoder {
     }
 
     // The caller removes exactly one leading byte-order mark from the file.
-    mutating func decode(_ bytes: Data, final: Bool) throws -> String {
+    mutating func decode(_ bytes: Data, final: Bool, clipboard: Bool = false) throws -> String {
         let joined = pending.isEmpty ? bytes : pending + bytes
         let end = final ? joined.endIndex : completeEnd(joined)
         pending = Data(joined[end...])
@@ -63,6 +63,11 @@ struct DocumentDecoder {
         }
         let cr = text.utf8.contains(13), lf = text.utf8.contains(10)
         guard cr || lf else { return text }
+        // A clipboard selection may legitimately mix line endings. Files
+        // still need one unambiguous format for a byte-preserving save.
+        if clipboard {
+            return cr ? text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n") : text
+        }
         let kind = cr ? (lf ? "\r\n" : "\r") : "\n"
         if let ending = ending, kind != ending { throw Failure.mixedNewlines }
         if cr && lf {
@@ -71,6 +76,28 @@ struct DocumentDecoder {
         }
         ending = kind
         return cr ? text.replacingOccurrences(of: kind, with: "\n") : text
+    }
+}
+
+// A user-initiated paste owns one immutable UTF-8 pasteboard value. The
+// renderer only receives the normalized block already written to the cache.
+final class ClipboardPaste {
+    let id = UUID().uuidString
+    private let bytes: Data
+    private var decoder = DocumentDecoder(header: Data())
+    private(set) var offset = 0
+    var count: Int { bytes.count }
+
+    init(_ bytes: Data) { self.bytes = bytes }
+
+    func next(at start: Int) throws -> String {
+        guard start == offset, offset < count else { throw CocoaError(.fileReadCorruptFile) }
+        // Allow for an incomplete UTF-8 scalar and CR held by the decoder.
+        let stop = min(count, offset + 65536 - 4)
+        let range = (bytes.startIndex + offset)..<(bytes.startIndex + stop)
+        let text = try decoder.decode(bytes[range], final:stop == count, clipboard:true)
+        offset = stop
+        return text
     }
 }
 

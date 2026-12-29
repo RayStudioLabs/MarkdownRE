@@ -676,6 +676,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     // a partial document. Retries restore the exact same version sequence.
     private var rejectedEdit: (id: String, through: Int)?
     private var copyRequest: Int?
+    private var pendingPaste: ClipboardPaste?
     private var sourceFocused = false
     private var sourceHistory = false
     private var editorActive = false
@@ -750,6 +751,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private func setDocument(_ input: DocumentSource) {
         rejectedEdit = nil
         copyRequest = nil
+        pendingPaste = nil
         sourceFocused = false
         sourceHistory = false
         group.owner?.updateEditTargets()
@@ -935,12 +937,38 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         }
     }
 
+    // Initiated only from a native user action. No script message can
+    // request the system clipboard. The one-use token belongs to this tab.
+    fileprivate func beginPaste(_ bytes: Data) -> Bool {
+        guard ready, editorActive, sourceFocused, !commandPending, !reloading,
+              pendingPaste == nil, bytes.count > 65536 else { return false }
+        let paste = ClipboardPaste(bytes)
+        pendingPaste = paste
+        send(["type":"pasteSource", "pasteId":paste.id, "length":paste.count]) { [weak self, weak paste] accepted in
+            guard let self, let paste, self.pendingPaste === paste else { return }
+            if !accepted { self.pendingPaste = nil }
+        }
+        return true
+    }
+
     private func stageSource(_ message: [String: Any]) {
         guard let id = message["sourceId"] as? String, let request = DocumentCache.integer(message["request"]) else { return }
         var reply: [String: Any] = ["type":"sourceStaged", "sourceId":id, "request":request]
         do {
             guard let cache = source, !reloading, rejectedEdit == nil else { throw CocoaError(.fileReadCorruptFile) }
-            try cache.stage(message)
+            if let pasteID = message["pasteId"] as? String {
+                guard let paste = pendingPaste, paste.id == pasteID, message["text"] == nil,
+                      let start = DocumentCache.integer(message["start"]) else { throw CocoaError(.fileReadCorruptFile) }
+                let chunk = try paste.next(at:start)
+                var block = message
+                block["text"] = chunk
+                try cache.stage(block)
+                reply["text"] = chunk
+                reply["end"] = paste.offset
+                if paste.offset == paste.count { pendingPaste = nil }
+            } else {
+                try cache.stage(message)
+            }
             // Save and quit use an inactivity deadline, not a total paste limit.
             checkpoint?.timer.fireDate = Date(timeIntervalSinceNow: 15)
         } catch { reply["error"] = error.localizedDescription }
@@ -985,6 +1013,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
 
     fileprivate func handlesEdit(_ command: String) -> Bool {
+        if command == "paste" { return editorActive && sourceFocused && !reloading }
         guard source != nil, !reloading else { return false }
         return sourceFocused || (sourceHistory && (command == "undo" || command == "redo"))
     }
@@ -1028,11 +1057,13 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
         case "readSource": readSource(data)
         case "copySource": copySource(data)
+        case "endPaste":
+            if let paste = pendingPaste, paste.id == data["pasteId"] as? String { pendingPaste = nil }
         case "stageSource": stageSource(data)
         case "abortSource": source?.abort(data)
         case "editSource": editSource(data)
         case "sourceFocus":
-            guard let cache = source, cache.id == data["sourceId"] as? String else { return }
+            guard (source?.id ?? "") == data["sourceId"] as? String else { return }
             sourceFocused = data["focused"] as? Bool == true
             sourceHistory = data["history"] as? Bool == true
             group.owner?.updateEditTargets()
@@ -1238,6 +1269,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         source = nil
         rejectedEdit = nil
         copyRequest = nil
+        pendingPaste = nil
         web.navigationDelegate = nil
         web.stopLoading()
         server.setFolder(nil,for:id)
@@ -1392,6 +1424,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc private func runSourceEdit(_ item: NSMenuItem) {
         guard let command = item.representedObject as? String, let doc = active, doc.handlesEdit(command) else { return }
+        if command == "paste" {
+            let board = NSPasteboard.general
+            if board.pasteboardItems?.count == 1, let bytes = board.data(forType:.string),
+               doc.beginPaste(bytes) { return }
+            // Preserve native handling for small, non-text and multi-item selections.
+            NSApp.sendAction(#selector(NSText.paste(_:)), to:nil, from:item)
+            return
+        }
         doc.send(["type":"edit", "command":command])
     }
     var recentMenu = NSMenu(title:tr("recent"))
@@ -1581,10 +1621,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for (command, key) in [("undo","z"), ("redo","z"), ("cut","x"), ("copy","c"), ("paste","v"), ("selectAll","a")] {
             let item = em.addItem(withTitle:tr(command), action:Selector(command + ":"), keyEquivalent:key)
             if command == "redo" { item.keyEquivalentModifierMask = [.command,.shift] }
-            if command != "paste" {
-                item.representedObject = command
-                editItems.append(item)
-            }
+            item.representedObject = command
+            editItems.append(item)
         }
         updateEditTargets()
         em.addItem(.separator());add(em,tr("find"),#selector(findInDocument(_:)),"f")
