@@ -62,6 +62,19 @@ async function check(engine) {
       ['start','0',true],['end','0',true],
       ['start','2',false],['cancel','2',false]
     ]);
+    // Returning to the old tab must accept the next keystroke without a click.
+    await page.evaluate(()=>window.receiveNative({type:'document', text:'Original', hasFile:false}));
+    await page.locator('button[data-layout=editor]').click();
+    const lines = page.locator('.monaco-editor .view-lines');
+    await lines.click({timeout:15000});
+    await page.keyboard.insertText('before');
+    await page.waitForFunction(()=>document.querySelector('.view-lines').innerText.includes('before'));
+    await page.evaluate(items=>window.receiveNative({type:'tabs',items,active:'5',pending:true}),items);
+    await page.waitForFunction(()=>document.activeElement===document.body);
+    await page.evaluate(items=>window.receiveNative({type:'tabs',items,active:'0'}),items);
+    await page.keyboard.insertText('after');
+    await page.waitForFunction(()=>document.querySelector('.view-lines').innerText.includes('beforeafter'));
+    assert.match(await lines.innerText(),/Original/);
     console.log('PASS tab strip',engine.name());
   } finally { await browser.close(); }
 }

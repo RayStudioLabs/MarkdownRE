@@ -10,7 +10,7 @@ export function setupTabs(bridge, t) {
   ghost.setAttribute('aria-hidden', 'true');
   ghost.hidden = true;
   bar.append(ghost);
-  let active, drag, timer;
+  let active, drag, timer, resumeFocus;
 
   function hideTip() {
     clearTimeout(timer);
@@ -59,9 +59,18 @@ export function setupTabs(bridge, t) {
     // This view can lend its tab strip to a new, still loading document.
     // Keep the old editor's layout and scroll position, but never edit it.
     if (bar.classList.contains('pending') !== pending) {
+      if (pending && !bar.contains(document.activeElement)) resumeFocus = document.activeElement;
       bar.classList.toggle('pending', pending);
       for (let sibling = bar.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
         sibling.inert = pending;
+      }
+      // Making the editor inert clears its keyboard focus. Restore it on
+      // return unless the user has already focused another control.
+      if (!pending) {
+        if (document.activeElement === document.body && resumeFocus?.isConnected) {
+          resumeFocus.focus({preventScroll:true});
+        }
+        resumeFocus = null;
       }
     }
     const previous = new Map(Array.from(list.children, tab => [tab.dataset.id, tab]));

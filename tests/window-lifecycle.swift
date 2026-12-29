@@ -432,12 +432,15 @@ precondition(pendingTab.window === secondTab.window && rapidTab.window === secon
 // and the closing renderer's eventual completion must not take focus.
 originalGroup.closeTab(rapidTab)
 precondition(originalGroup.selected === pendingTab && originalGroup.displayed === secondTab)
+originalGroup.drag("start", doc:pendingTab, all:false)
 let pendingDeadline = Date(timeIntervalSinceNow: 12)
 while !pendingTab.loadingView.isHidden && Date() < pendingDeadline {
     precondition(originalGroup.displayed?.hasFrame == true, "Tab strip disappeared while creating a tab")
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
 }
-precondition(pendingTab.ready && originalGroup.displayed === pendingTab && secondTab.container.isHidden)
+precondition(pendingTab.ready && pendingTab.hasFrame && originalGroup.displayed === secondTab)
+originalGroup.drag("cancel", doc:pendingTab, all:false)
+precondition(originalGroup.displayed === pendingTab && secondTab.container.isHidden)
 originalGroup.closeTab(pendingTab)
 precondition(originalGroup.selected === secondTab && originalGroup.displayed === secondTab)
 print("New command kept the original window and a painted tab strip through rapid open and close")

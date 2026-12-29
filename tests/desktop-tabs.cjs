@@ -17,7 +17,7 @@ const path = require('node:path');
   try {
     const current = async () => app.evaluate(({BaseWindow})=>BaseWindow.getAllWindows().map(win=>({
       id:win.id, bounds:win.getContentBounds(), active:win.active?.id, displayed:win.displayed?.id,
-      ids:win.tabs.map(doc=>doc.id)
+      painted:win.active?.painted, ids:win.tabs.map(doc=>doc.id)
     })));
     const waitFor = async predicate => {
       for (let i=0;i<120;i++) {
@@ -104,6 +104,12 @@ const path = require('node:path');
     await page.waitForSelector('.document-tab.active.dirty');
     await drop(false,target.bounds.x+200,target.bounds.y+150);
     const split = await waitFor(w=>w.length===2);
+    // Keep a pointer captured on the old tab strip while New loads.
+    const other = pages[headings.indexOf('b.md')];
+    const gesture = action => other.evaluate(({action,id})=>{
+      window.desktopBridge.postMessage({type:'tab', action, id, x:0, y:0});
+    },{action,id:String(b)});
+    await gesture('start');
     // The menu's own window takes precedence over the most recent one. Check
     // the instant after the click, before the new renderer can become ready.
     const extra = app.waitForEvent('window');
@@ -119,12 +125,19 @@ const path = require('node:path');
     assert.equal(creating.visible,b);
     assert.equal(creating.ready,false);
     const extraPage = await extra;
+    await waitFor(w=>w.some(v=>v.id===target.id && v.painted && v.active===creating.selected));
+    assert.equal((await current()).find(v=>v.id===target.id).displayed,b);
+    await other.waitForSelector('#tab-bar.pending .document-tab:nth-child(2).active');
+    await gesture('cancel');
     await extraPage.waitForSelector('.document-tab:nth-child(2).active');
     await waitFor(w=>w.length===2 && w.some(v=>v.id===target.id && v.displayed===creating.selected));
     await extraPage.locator('.document-tab.active .tab-close').click();
     await waitFor(w=>w.length===2 && w.some(v=>v.id===target.id && v.displayed===b && v.ids.length===1));
     await app.evaluate(({Menu},id)=>Menu.getApplicationMenu().getMenuItemById('window-'+id).click(),c);
     await page.waitForSelector('.document-tab.active.dirty');
+    await page.locator('.monaco-editor .view-lines').click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText('before');
     const opened = app.waitForEvent('window');
     await app.evaluate(({BaseWindow,Menu},id)=>{
       BaseWindow.getAllWindows().find(win=>win.active.id===id).setBounds({x:180,y:60,width:600,height:440});
@@ -135,6 +148,8 @@ const path = require('node:path');
     assert.equal(pair.ids.length,2);
     await app.evaluate(({Menu},id)=>Menu.getApplicationMenu().getMenuItemById('window-'+id).click(),c);
     await page.waitForSelector('.document-tab:first-child.active.dirty');
+    await page.keyboard.insertText('after');
+    await page.waitForFunction(()=>document.querySelector('.view-lines').innerText.includes('beforeafter'));
     await drop(true,target.bounds.x+12,target.bounds.y+12);
     const [merged] = await waitFor(w=>w.length===1);
     assert.deepEqual(merged.ids,[b,...pair.ids]);

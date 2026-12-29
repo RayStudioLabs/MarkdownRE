@@ -428,6 +428,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
     // Selection changes immediately. While a new WebView starts, the last
     // painted view keeps the tab strip in place and masks its old document.
     private(set) weak var displayed: DocumentWindow?
+    private var draggingTab = false
     weak var owner: AppDelegate?
     private var moveTimer: Timer?
 
@@ -466,14 +467,21 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         refresh()
     }
 
-    fileprivate func display(_ doc: DocumentWindow) {
+    private func display(_ doc: DocumentWindow) {
         guard selected === doc else { return }
         if displayed !== doc {
+            if draggingTab { highlight(nil); draggingTab = false }
             displayed?.container.isHidden = true
             displayed = doc
             doc.container.isHidden = false
         }
         window.makeFirstResponder(doc.web)
+    }
+
+    fileprivate func displayReadyTab() {
+        // Keep the view that owns pointer capture until it receives the drop.
+        guard !draggingTab, let selected, selected !== displayed, selected.hasFrame else { return }
+        display(selected)
     }
 
     func refresh() {
@@ -494,7 +502,10 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         let index = tabs.firstIndex(of: docs[0])!
         for doc in docs {
             doc.showRequested = false
-            if displayed === doc { displayed = nil }
+            if displayed === doc {
+                displayed = nil
+                if draggingTab { highlight(nil); draggingTab = false }
+            }
             doc.container.removeFromSuperview()
         }
         tabs.removeAll { docs.contains($0) }
@@ -559,9 +570,13 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
     func drag(_ action: String, doc: DocumentWindow, all: Bool) {
         let point = NSEvent.mouseLocation
         switch action {
-        case "start", "move": highlight(target(at:point, titleBar:false)?.selected)
-        case "cancel": highlight(nil)
-        case "end": drop(doc, all:all, at:point)
+        case "start", "move":
+            draggingTab = true
+            highlight(target(at:point, titleBar:false)?.displayed)
+        case "cancel", "end":
+            draggingTab = false
+            if action == "end" { drop(doc, all:all, at:point) } else { highlight(nil) }
+            displayReadyTab()
         default: break
         }
     }
@@ -889,7 +904,11 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         group.select(self)
         showRequested = true
         if window.isMiniaturized { window.deminiaturize(nil) }
-        if hasFrame && !window.isKeyWindow { bringForward() }
+        // A New command from Help or About targets the existing document
+        // window. Raise it now, while the command still owns the focus.
+        if !window.isKeyWindow && (hasFrame || (window.isVisible && NSApp.keyWindow != nil)) {
+            bringForward()
+        }
     }
     private func bringForward() {
         window.makeKeyAndOrderFront(nil)
@@ -897,7 +916,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
     private func presentFrame() {
         guard showRequested, group.selected === self else { return }
-        if group.displayed !== self { group.display(self) }
+        group.displayReadyTab()
         // A late WebKit callback must not raise a window the user has left.
         if !window.isVisible && !window.isMiniaturized { bringForward() }
     }

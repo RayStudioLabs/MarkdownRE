@@ -46,10 +46,11 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
     // The old renderer paints the new tab strip until the new renderer
     // has its own toolbar. A late displayReady cannot change selection.
     if (win.displayed !== doc && (doc.painted || !win.displayed?.painted)) {
-      if (win.displayed) win.contentView.removeChildView(win.displayed.view);
+      if (win.displayed) detachView(win);
       closeStartPage(win);
       win.displayed = doc;
       win.contentView.addChildView(view);
+      if (drag?.target?.win === win) highlight(win);
     }
     resize(win);
     refresh(win);
@@ -61,23 +62,35 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
 
   function displayReady(doc) {
     doc.painted = true;
-    if (doc.win.active === doc && doc.win.displayed !== doc) activate(doc);
+    // Pointer capture belongs to the old strip until the drag ends.
+    if (doc.win.active === doc && doc.win.displayed !== doc && drag?.source !== doc.win) activate(doc);
   }
 
   function focus(doc) {
+    const {win} = doc;
     activate(doc);
-    if (doc.win.isMinimized()) doc.win.restore();
-    if (!doc.win.isVisible()) doc.win.show();
-    if (!doc.win.isFocused()) doc.win.focus();
+    if (win.isMinimized()) win.restore();
+    if (!win.isVisible()) win.show();
+    if (!win.isFocused()) {
+      win.focus();
+      // A menu click toggles the checkbox before native focus is delivered.
+      updateChecks(win);
+    }
+  }
+
+  function detachView(win) {
+    if (drag?.source === win) {
+      highlight(null);
+      drag = null;
+    }
+    win.contentView.removeChildView(win.displayed.view);
+    win.displayed = null;
   }
 
   function remove(win, tabs) {
     const index = win.tabs.indexOf(win.active);
     win.tabs = win.tabs.filter(tab => !tabs.includes(tab));
-    if (tabs.includes(win.displayed)) {
-      win.contentView.removeChildView(win.displayed.view);
-      win.displayed = null;
-    }
+    if (tabs.includes(win.displayed)) detachView(win);
     if (tabs.includes(win.active)) {
       win.active = null;
       if (win.tabs.length) activate(win.tabs[Math.min(index,win.tabs.length-1)]);
@@ -118,10 +131,11 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
   }
 
   function highlight(target) {
-    if (!drag || target === drag.target) return;
-    if (drag.target?.active) send(drag.target.active,{type:'tabTarget',show:false});
-    drag.target = target;
-    if (target?.active) send(target.active,{type:'tabTarget',show:true});
+    const strip = target?.displayed;
+    if (!drag || strip === drag.target) return;
+    if (drag.target) send(drag.target,{type:'tabTarget',show:false});
+    drag.target = strip;
+    if (strip) send(strip,{type:'tabTarget',show:true});
   }
 
   function transfer(source, target, tabs, active) {
@@ -173,7 +187,12 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
 
   function handle(sender, {action,id,all,x,y}) {
     const source = sender.win;
-    if (source.displayed !== sender || source.closing) return;
+    if (source.displayed !== sender) return;
+    // A close prompt can interrupt pointer capture, then be cancelled.
+    if (source.closing) {
+      if (action !== 'cancel' && action !== 'end') return;
+      action = 'cancel';
+    }
     const tab = source.tabs.find(doc => String(doc.id) === id);
     if (action === 'select' && tab) focus(tab);
     if (action === 'close' && tab) void close(source,[tab]);
@@ -190,7 +209,11 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
     const session = drag;
     highlight(null);
     drag = null;
-    if (action === 'cancel' || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (action === 'end' && Number.isFinite(x) && Number.isFinite(y)) drop(source,session,x,y);
+    if (source.active?.painted && source.displayed !== source.active) activate(source.active);
+  }
+
+  function drop(source, session, x, y) {
     const active = session.all ? source.active : session.tab;
     if (!source.tabs.includes(active)) return;
 
