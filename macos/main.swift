@@ -44,6 +44,21 @@ private final class PDFOutput {
     private let destination: URL, staging: URL, temporary: URL, file: FileHandle
     private let original: DocumentRevision?
     private(set) var failure: Error?
+    private var pending = Data()
+
+    // Core Graphics can issue many tiny writes per object. Coalesce those
+    // callbacks, but send larger blocks straight to disk without copying.
+    private func write(_ bytes: UnsafeRawBufferPointer) throws {
+        let limit = 16 * 1024
+        if bytes.count + pending.count > limit { try flush() }
+        if bytes.count >= limit { try file.write(contentsOf: bytes) }
+        else { pending.append(contentsOf: bytes) }
+    }
+    private func flush() throws {
+        guard !pending.isEmpty else { return }
+        try file.write(contentsOf: pending)
+        pending.removeAll(keepingCapacity: true)
+    }
 
     init(_ destination: URL) throws {
         self.destination = destination
@@ -74,7 +89,7 @@ private final class PDFOutput {
             let output = Unmanaged<PDFOutput>.fromOpaque(info!).takeUnretainedValue()
             guard output.failure == nil else { return 0 }
             do {
-                try output.file.write(contentsOf: UnsafeRawBufferPointer(start: bytes, count: count))
+                try output.write(UnsafeRawBufferPointer(start: bytes, count: count))
                 return count
             } catch {
                 output.failure = error
@@ -92,6 +107,7 @@ private final class PDFOutput {
     }
     func commit() throws {
         if let failure = failure { throw failure }
+        try flush()
         try file.synchronize()
         try file.close()
         let fm = FileManager.default
@@ -194,7 +210,7 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
           const range = document.createRange(); range.selectNodeContents(walker.currentNode);
           for (const r of range.getClientRects()) if (r.height > 0) spans.push([r.top, r.bottom]);
         }
-        for (const e of document.querySelectorAll('#preview img, #preview svg, #preview tr')) {
+        for (const e of document.querySelectorAll('#preview img, #preview svg, #preview tr, #preview hr')) {
           const r = e.getBoundingClientRect(); if (r.height > 0) spans.push([r.top, r.bottom]);
         }
         const tables = Array.from(document.querySelectorAll('#preview table')).map(table => {
@@ -311,6 +327,23 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
                     let required = bottom - top <= available ? bottom : opening
                     if top > start + 2 && top < end && required > end { end = top - 1 }
                 }
+                // WebKit emits a line's entire text even when only a fraction
+                // of its top pixel intersects the capture rect. Prefer a shared
+                // integral cut in the whitespace between adjacent lines.
+                var above = start, below = height
+                for span in spans where span.count == 2 {
+                    if span[0] < end { above = max(above, span[1]) }
+                    else { below = min(below, span[0]) }
+                }
+                // A leading heading can have a collapsed CSS margin.
+                // If a keep-together break landed before the first visible
+                // item, advance over the margin without emitting a sheet.
+                if start == 0 && above == start && below < height {
+                    start = end
+                    continue
+                }
+                let gap = floor((above + below) / 2)
+                if gap > max(above, start + 40) && gap < end { end = max(gap, floor(end) - 10) }
             }
             let header = repeatedHeight > 0 ? continued.map {
                 CGRect(x: 0, y: CGFloat($0[0]), width: width, height: repeatedHeight)
