@@ -19,7 +19,7 @@ with TemporaryDirectory(prefix='markdownre-long-') as directory:
     work = Path(directory)
     (work / 'main.swift').write_text(source[:source.rindex(entry)] + Path('tests/long-document.swift').read_text())
     run(['swiftc', '-swift-version', '5', '-target', f'{machine()}-apple-macosx13.0',
-         'macos/Server.swift', work / 'main.swift', '-o', work / 'LongDocument',
+         'macos/Server.swift', 'macos/DocumentCache.swift', work / 'main.swift', '-o', work / 'LongDocument',
          '-framework', 'AppKit', '-framework', 'WebKit', '-framework', 'Network',
          '-framework', 'UniformTypeIdentifiers'], check=True)
     run([work / 'LongDocument', Path('web-dist').resolve(), work / 'fixture.md'], check=True, timeout=120)

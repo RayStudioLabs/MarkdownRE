@@ -431,25 +431,26 @@ final class DocumentBuffer {
         }
     }
 
+    static func number(_ value: Any?) -> Int? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              let count = n as? Int, count >= 0 else { return nil }
+        return count
+    }
+
     private func apply(_ message: [String: Any]) -> Bool {
-        func number(_ value: Any?) -> Int? {
-            guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
-                  let count = n as? Int, count >= 0 else { return nil }
-            return count
-        }
         let source: NSString = working ?? saved
         func boundary(_ index: Int) -> Bool {
             index == source.length || !(0xdc00...0xdfff).contains(source.character(at: index))
         }
-        guard number(message["beforeLength"]) == source.length,
-              let length = number(message["length"]),
+        guard Self.number(message["beforeLength"]) == source.length,
+              let length = Self.number(message["length"]),
               let changes = message["changes"] as? [[String: Any]], !changes.isEmpty else { return false }
         // Validate the entire batch before touching the live buffer. Offsets
         // are descending and relative to the same pre-edit document.
         var edits: [(NSRange, String)] = []
         var cursor = source.length, expected = cursor
         for change in changes {
-            guard let start = number(change["rangeOffset"]), let count = number(change["rangeLength"]),
+            guard let start = Self.number(change["rangeOffset"]), let count = Self.number(change["rangeLength"]),
                   count <= cursor - start, boundary(start), boundary(start + count),
                   let value = change["text"] as? String, !value.utf8.contains(13) else { return false }
             edits.append((NSRange(location: start, length: count), value))
@@ -482,6 +483,15 @@ final class DocumentBuffer {
     }
 }
 
+extension DocumentDecoder.Failure: LocalizedError {
+    var errorDescription: String? {
+        switch self {
+        case .invalidEncoding: return tr("encodingError")
+        case .mixedNewlines: return tr("mixedNewlines")
+        }
+    }
+}
+
 final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     let id = UUID().uuidString
     let tabID = UUID().uuidString
@@ -494,11 +504,20 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     let loadingView: NSView
     var url: URL?
     private let buffer = DocumentBuffer()
+    private let sourceQueue = DispatchQueue(label: "MarkdownRE.preview", qos: .userInitiated)
+    private(set) var source: DocumentCache?
+    private var openingSource: String?
     var text: String {
-        get { buffer.text }
-        set { buffer.change(["text": newValue]) }
+        get { (try? source?.materialize()) ?? buffer.text }
+        set {
+            if let snapshot = source {
+                guard let original = try? snapshot.materialize() else { return }
+                setDocument(.text(original, snapshot.format, modifiedAt))
+            }
+            buffer.change(["text": newValue])
+        }
     }
-    var savedText: String { buffer.savedText }
+    var savedText: String { source == nil ? buffer.savedText : text }
     var isEdited: Bool { buffer.isEdited }
     var encoding: String.Encoding = .utf8
     var byteOrderMark = Data()
@@ -509,7 +528,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     var closed: (() -> Void)?
     private var pdfExporter: PDFExporter?
 
-    init(server: ResourceServer, url: URL?, group: DocumentGroup = DocumentGroup()) throws {
+    init(server: ResourceServer, url: URL?, group: DocumentGroup = DocumentGroup(), prepared: DocumentSource? = nil) throws {
         self.group = group
         self.server = server
         self.url = url
@@ -531,7 +550,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         web = WKWebView(frame:.zero, configuration:configuration)
         loadingView = NSView(frame: .zero)
         super.init()
-        if let url = url { try readFile(url) }
+        if let url = url { setDocument(try prepared ?? DocumentSource.read(url)) }
         controller.add(self, name:"app")
         web.navigationDelegate = self
         container.autoresizingMask = [.width,.height]
@@ -557,37 +576,24 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
     }
 
-    private func readFile(_ file: URL) throws {
-        let date = modificationDate(file)
-        let data = try Data(contentsOf: file, options: .mappedIfSafe)
-        let format: String.Encoding
-        let mark: Data
-        if data.starts(with: [0xff, 0xfe]) {
-            format = .utf16LittleEndian; mark = Data([0xff, 0xfe])
-        } else if data.starts(with: [0xfe, 0xff]) {
-            format = .utf16BigEndian; mark = Data([0xfe, 0xff])
-        } else {
-            format = .utf8; mark = data.starts(with: [0xef, 0xbb, 0xbf]) ? Data([0xef, 0xbb, 0xbf]) : Data()
+    private func setDocument(_ input: DocumentSource) {
+        let format: DocumentDecoder
+        openingSource = nil
+        switch input {
+        case .preview(let snapshot):
+            source = snapshot
+            format = snapshot.format
+            modifiedAt = snapshot.modifiedAt
+            buffer.reset(to: "")
+        case .text(let contents, let decoder, let date):
+            source = nil
+            format = decoder
+            modifiedAt = date
+            buffer.reset(to: contents)
         }
-        guard let raw = String(data: data.dropFirst(mark.count), encoding: format) else {
-            throw NSError(domain: "MarkdownRE", code: 2, userInfo: [NSLocalizedDescriptionKey: tr("encodingError")])
-        }
-        var ending = "\n"
-        if raw.utf8.contains(13) {
-            ending = raw.utf8.contains(10) ? "\r\n" : "\r"
-            if ending == "\r\n" {
-                let other = raw.replacingOccurrences(of: "\r\n", with: "")
-                if other.utf8.contains(13) || other.utf8.contains(10) {
-                    throw NSError(domain: "MarkdownRE", code: 3, userInfo: [NSLocalizedDescriptionKey: tr("mixedNewlines")])
-                }
-            }
-        }
-        // Commit the new buffer and save format only after the entire read succeeds.
-        newline = ending
-        encoding = format
-        byteOrderMark = mark
-        modifiedAt = date
-        buffer.reset(to: ending == "\n" ? raw : raw.replacingOccurrences(of: ending, with: "\n"))
+        newline = format.newline
+        encoding = format.encoding
+        byteOrderMark = format.byteOrderMark
     }
 
     private func checkSync() -> Bool {
@@ -609,7 +615,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
         do {
-            try readFile(file)
+            setDocument(try DocumentSource.read(file, allowCache: false))
             updateTitle()
             result["text"] = text
         } catch { showError(error.localizedDescription) }
@@ -671,12 +677,67 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         send(settings) { [weak self] success in
             guard let self = self else { return }
             guard success else { self.reveal(); self.showError(tr("settingsFailed")); return }
-            self.send(["type":"document","text":self.text,"hasFile":self.url != nil,"base":self.server.origin + "doc/\(self.id)/"]) { [weak self] success in
+            var document: [String: Any] = ["type":"document","hasFile":self.url != nil,"base":self.server.origin + "doc/\(self.id)/"]
+            if let source = self.source { document["source"] = ["id":source.id, "length":source.length] }
+            else { document["text"] = self.buffer.text }
+            self.send(document) { [weak self] success in
                 guard let self = self else { return }
                 if !success { self.reveal(); self.showError(tr("documentFailed")) }
             }
         }
     }
+    private func readSource(_ message: [String: Any], open: Bool) {
+        guard let sourceID = message["sourceId"] as? String else { return }
+        var response: [String: Any] = ["type":open ? "sourceText" : "sourceRange", "sourceId":sourceID]
+        if !open {
+            guard let request = message["request"] as? NSNumber,
+                  CFGetTypeID(request) != CFBooleanGetTypeID(), request.doubleValue.isFinite else { return }
+            response["request"] = request
+        }
+        let failure = response.merging(["error":tr("documentFailed")]) { _, new in new }
+        guard let snapshot = source, snapshot.id == sourceID else { send(failure); return }
+        let start = DocumentBuffer.number(message["start"]), length = DocumentBuffer.number(message["length"])
+        if open {
+            guard openingSource == nil else { return }
+            openingSource = sourceID
+        }
+        let reply = response
+        sourceQueue.async { [weak self, weak snapshot] in
+            let result: String?
+            if open { result = try? snapshot?.materialize() }
+            else if let start = start, let length = length { result = try? snapshot?.read(start: start, length: length) }
+            else { result = nil }
+            DispatchQueue.main.async { [weak self, weak snapshot] in
+                guard let self = self, self.ready else { return }
+                guard let snapshot = snapshot, self.source === snapshot, let value = result else {
+                    if open && self.openingSource == sourceID { self.openingSource = nil }
+                    self.send(failure)
+                    return
+                }
+                var packet = reply
+                packet["text"] = value
+                // Prepare the native mirror before the page can emit its first edit.
+                if open {
+                    self.buffer.reset(to: value)
+                    self.source = nil
+                }
+                // Passing strings as arguments avoids generating JavaScript
+                // source code from hundreds of thousands of characters.
+                self.web.callAsyncJavaScript("window.receiveNative(message)", arguments: ["message":packet], in: nil, in: .page) { [weak self] delivery in
+                    guard let self = self, self.ready else { return }
+                    if open {
+                        guard self.openingSource == sourceID else { return }
+                        self.openingSource = nil
+                    }
+                    if case .failure = delivery {
+                        if open && !self.isEdited { self.setDocument(.preview(snapshot)) }
+                        self.send(failure)
+                    }
+                }
+            }
+        }
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, let data = message.body as? [String:Any], let type = data["type"] as? String else { return }
         switch type {
@@ -694,7 +755,10 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         case "openDocument": (NSApp.delegate as? AppDelegate)?.openDocument(nil)
         case "reloadDocument": reloadDocument()
         case "saveDocument": _ = save()
+        case "readSource": readSource(data, open: false)
+        case "openSource": readSource(data, open: true)
         case "changed":
+            guard source == nil else { return }
             let wasEdited = isEdited, syncing = buffer.needsResync
             buffer.change(data)
             if !syncing && buffer.needsResync { send(["type":"requestResync"]) }
@@ -764,14 +828,19 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             if alert.runModal() != .alertSecondButtonReturn { return false }
         }
         guard checkSync() else { return false }
-        let snapshot = text
-        let output = newline == "\n" ? snapshot : snapshot.replacingOccurrences(of:"\n",with:newline)
-        guard var data = output.data(using:encoding) else { showError(tr("saveEncoding")); return false }
-        if !byteOrderMark.isEmpty { data.insert(contentsOf: byteOrderMark, at: 0) }
         do {
-            try data.write(to:file,options:.atomic)
+            if let source = source {
+                try source.save(to: file)
+            } else {
+                let snapshot = buffer.text
+                let output = newline == "\n" ? snapshot : snapshot.replacingOccurrences(of:"\n",with:newline)
+                guard var data = output.data(using:encoding) else { showError(tr("saveEncoding")); return false }
+                if !byteOrderMark.isEmpty { data.insert(contentsOf: byteOrderMark, at: 0) }
+                try data.write(to:file,options:.atomic)
+                buffer.reset(to: snapshot)
+            }
             let pathChanged = url != file
-            url = file; buffer.reset(to: snapshot); modifiedAt = modificationDate(file)
+            url = file; modifiedAt = modificationDate(file)
             server.setFolder(file.deletingLastPathComponent(),for:id); updateTitle()
             if pathChanged { send(["type":"documentBase", "base":server.origin + "doc/\(id)/"]) }
             (NSApp.delegate as? AppDelegate)?.recordRecent(file)
@@ -787,6 +856,8 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     func dispose() {
         showRequested = false
         ready = false
+        source = nil
+        openingSource = nil
         web.navigationDelegate = nil
         web.stopLoading()
         server.setFolder(nil,for:id)
@@ -918,6 +989,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var server: ResourceServer!
     var windows: [DocumentWindow] = []
+    private let openQueue = DispatchQueue(label: "MarkdownRE.open", qos: .userInitiated)
+    private var pendingFiles = Set<URL>()
     private var documentMenu = NSMenu()
     var recentMenu = NSMenu(title:tr("recent"))
     var markdownHelp: MarkdownHelpWindow?
@@ -934,7 +1007,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupMenus()
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.3) { if self.windows.isEmpty { self.newDocument(nil) } }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.3) {
+            if self.windows.isEmpty && self.pendingFiles.isEmpty { self.newDocument(nil) }
+        }
     }
     func application(_ application: NSApplication, open urls: [URL]) { for url in urls { open(url) } }
     func application(_ sender: NSApplication, openFile filename: String) -> Bool { open(URL(fileURLWithPath:filename)); return true }
@@ -944,10 +1019,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var active: DocumentWindow? { (NSApp.keyWindow?.delegate as? DocumentGroup)?.selected }
     func open(_ url: URL?) {
         if let url = url, let existing = windows.first(where: { $0.url?.standardizedFileURL == url.standardizedFileURL }) { existing.show(); return }
+        // Preserve selection order for multi-open while a long file is being prepared.
+        if let url = url, !pendingFiles.isEmpty || DocumentCache.eligible(url) {
+            let key = url.standardizedFileURL
+            guard pendingFiles.insert(key).inserted else { return }
+            openQueue.async { [weak self] in
+                let prepared = Result { try DocumentSource.read(url) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.pendingFiles.remove(key)
+                    if let existing = self.windows.first(where: { $0.url?.standardizedFileURL == key }) {
+                        existing.show()
+                    } else {
+                        self.finishOpen(url, prepared: prepared)
+                    }
+                }
+            }
+            return
+        }
+        finishOpen(url, prepared: nil)
+    }
+    private func finishOpen(_ url: URL?, prepared: Result<DocumentSource, Error>?) {
         do {
             let target = active?.group ?? lastGroup.flatMap { $0.tabs.isEmpty ? nil : $0 }
                 ?? windows.last(where: { !$0.group.tabs.isEmpty })?.group
-            let doc = try DocumentWindow(server:server,url:url,group:target ?? DocumentGroup())
+            let doc = try DocumentWindow(server:server,url:url,group:target ?? DocumentGroup(),prepared:prepared?.get())
             track(doc)
             doc.show(); if let url = url { recordRecent(url) }
         } catch { let a=NSAlert(); a.messageText=tr("openFailed"); a.informativeText=error.localizedDescription;a.runModal() }
