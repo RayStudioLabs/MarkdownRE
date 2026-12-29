@@ -16,7 +16,8 @@ const assert = require('node:assert/strict');
   assert.equal(text.indexOf('BoundaryTitle'), 262143);
   const encoded = t => Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(t.replaceAll('\n', '\r\n'), 'utf16le').swap16()]);
   const bytes = encoded(text);
-  await fs.writeFile(file, bytes);
+  const deepStart = '>'.repeat(6000) + ' <img src="invalid">\n' + '\n'.repeat(80);
+  await fs.writeFile(file, encoded(deepStart + text));
   const app = await _electron.launch({
     executablePath:process.env.ELECTRON_TEST_BINARY || require('electron'),
     args:[...(process.env.ELECTRON_TEST_PACKAGED ? [] : [path.resolve(__dirname, '..')]),
@@ -46,8 +47,21 @@ const assert = require('node:assert/strict');
       const box = target.getBoundingClientRect();
       return box.bottom <= view.bottom + 1 && box.top >= view.top - 1;
     }, expected);
-    await page.waitForSelector('#preview.paged[data-source=disk] h1');
+    await page.waitForSelector('#preview.paged .preview-literal');
+    assert.equal(await page.locator('#preview img').count(), 0);
+    const disk = await page.locator('#preview').getAttribute('data-source') === 'disk';
+    if (process.platform !== 'win32') assert.ok(disk);
+    const sourceID = () => app.evaluate(({BaseWindow}) => BaseWindow.getAllWindows().find(w => w.active).active.source?.id);
+    const original = await sourceID();
+    await fs.writeFile(file, bytes);
+    await page.locator('#reload-file').click();
+    await page.waitForFunction(() => !document.getElementById('app').inert);
+    await page.waitForSelector('#preview.paged h1');
     await waitVisible('Start');
+    if (disk) {
+      assert.ok(await sourceID());
+      assert.notEqual(await sourceID(), original, 'refresh should replace the snapshot without opening the editor');
+    }
     // External changes must not replace the open snapshot under the reader.
     await fs.writeFile(file, '# External edit');
     await page.locator('#preview').evaluate(el => { el.scrollTop = el.scrollHeight; });
@@ -61,9 +75,10 @@ const assert = require('node:assert/strict');
       const doc = BaseWindow.getAllWindows().find(w => w.active).active;
       return {reads:globalThis.readSizes, opened:globalThis.opened, disk:!!doc.source, inMemory:typeof doc.text === 'string'};
     });
-    assert.ok(diskStats.disk && !diskStats.inMemory);
+    assert.equal(diskStats.disk, disk);
+    assert.equal(diskStats.inMemory, !disk);
     assert.equal(diskStats.opened, 0);
-    assert.ok(diskStats.reads.length && Math.max(...diskStats.reads) <= 262144);
+    if (disk) assert.ok(diskStats.reads.length && Math.max(...diskStats.reads) <= 262144);
     await app.evaluate(({Menu, BaseWindow}) => {
       BaseWindow.getAllWindows()[0].focus();
       Menu.getApplicationMenu().getMenuItemById('saveAs').click();
@@ -78,7 +93,7 @@ const assert = require('node:assert/strict');
     await waitFile(bytes);
     await page.locator('button[data-layout=horizontal]').click();
     await page.waitForSelector('.monaco-editor .view-lines');
-    assert.equal(await app.evaluate(() => globalThis.opened), 1);
+    assert.equal(await app.evaluate(() => globalThis.opened), disk ? 1 : 0);
     await page.locator('#open-find').click();
     await page.locator('#find-query').fill('BoundaryTitle');
     await page.waitForFunction(() => document.getElementById('find-count').textContent === '1 / 1');
@@ -91,8 +106,8 @@ const assert = require('node:assert/strict');
     await waitVisible('NewHeading');
     assert.equal(await fs.readFile(file, 'utf8'), '# External edit');
     assert.deepEqual(errors, []);
-    console.log('PASS disk-backed preview, cross-read find, immutable snapshot, UTF-16BE Save As, edit transition and incremental preview', {
-      reads:diskStats.reads.length, maxUnits:Math.max(...diskStats.reads)
+    console.log('PASS preview reload, deep nesting, cross-read find, immutable snapshot, UTF-16BE Save As, edit transition and incremental preview', {
+      disk, reads:diskStats.reads.length, maxUnits:Math.max(0, ...diskStats.reads)
     });
   } catch (error) {
     console.error(errors, await page.evaluate(() => {

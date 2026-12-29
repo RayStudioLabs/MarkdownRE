@@ -165,7 +165,7 @@ async function save(doc,saveAs=false) {
     if (source && source !== doc.source) closeSource(source);
   }
 }
-async function reloadDocument(doc) {
+async function reloadDocument(doc, previewOnly) {
   if (doc.reloading) return;
   const result = {type:'reloadFinished', hasFile:!!doc.file};
   if (doc.needsResync) {
@@ -174,7 +174,7 @@ async function reloadDocument(doc) {
     send(doc, result);
     return;
   }
-  if (!doc.file || doc.saving || doc.closing) { send(doc, result); return; }
+  if (!doc.file || doc.saving || doc.closing || doc.openingSource) { send(doc, result); return; }
   doc.reloading = true;
   try {
     if (doc.text !== doc.savedText) {
@@ -183,10 +183,22 @@ async function reloadDocument(doc) {
       });
       if (choice.response !== 1) return;
     }
-    const {text, ...format} = decodeDocument(await fs.readFile(doc.file));
+    let next;
+    if (previewOnly && doc.text === doc.savedText) next = await openDocumentFile(doc.file);
+    else {
+      const {text, ...format} = decodeDocument(await fs.readFile(doc.file));
+      next = {text, format};
+    }
+    if (!documents.has(doc.id)) {
+      if (next.source) closeSource(next.source);
+      return;
+    }
     releaseSource(doc);
-    doc.format = format;
-    doc.text = doc.savedText = result.text = text;
+    doc.format = next.format;
+    doc.text = doc.savedText = next.text;
+    doc.source = next.source;
+    if (next.source) result.source = {id:next.source.id, length:next.source.length};
+    else result.text = next.text;
     updateTitle(doc);
   } catch (error) {
     await errorBox(doc, error);
@@ -375,7 +387,7 @@ async function start(){
         break;
       }
       case 'openDocument':if(doc.win.active===doc)void chooseOpen(doc.win);break;
-      case 'reloadDocument':void reloadDocument(doc);break;
+      case 'reloadDocument':void reloadDocument(doc, message.previewOnly === true);break;
       case 'saveDocument':void save(doc);break;
       case 'theme':if(themes.has(message.theme)){preferences.theme=message.theme;storePreferences();for(const d of documents.values())send(d,{type:'theme',theme:message.theme});if(aboutWindow&&!aboutWindow.isDestroyed())void aboutWindow.webContents.executeJavaScript(`window.setAboutTheme?.(${JSON.stringify(message.theme)})`);}break;
       case 'ratios':for(const key of ['horizontal','vertical'])if(Number.isFinite(message[key])&&message[key]>=0.15&&message[key]<=0.85)preferences[key]=message[key];storePreferences();break;

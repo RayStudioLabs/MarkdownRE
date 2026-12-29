@@ -108,7 +108,7 @@ reloadButton.onclick = () => {
   // and disk read are pending. Native messages still reach this window.
   $('#app').inert = true;
   reloadButton.disabled = true;
-  bridge('reloadDocument');
+  bridge('reloadDocument', {previewOnly:state.layout === 'preview' && !editorPromise});
 };
 $('#save-file').onclick = () => bridge('saveDocument');
 for (const command of ['undo', 'redo']) {
@@ -245,6 +245,13 @@ function setSize(length, large) {
   state.large = large;
   $('#large-document').hidden = !large;
   if (editor) editorModule.updateEditorSize(editor, large);
+}
+function setDiskSource(metadata) {
+  state.source?.close();
+  state.source = documentSource(metadata, bridge, () => t('documentFailed'));
+  state.text = '';
+  setSize(metadata.length, true);
+  $('#preview').dataset.source = 'disk';
 }
 function setSource(text, preserveSelection = false) {
   state.source?.close();
@@ -401,13 +408,8 @@ window.receiveNative = (message) => {
     find.close(false);
     find.contentChanged();
     state.base = message.base || '';
-    if (message.source) {
-      state.source?.close();
-      state.source = documentSource(message.source, bridge, () => t('documentFailed'));
-      state.text = '';
-      setSize(message.source.length, true);
-      $('#preview').dataset.source = 'disk';
-    } else setSource(message.text || '');
+    if (message.source) setDiskSource(message.source);
+    else setSource(message.text || '');
     const wasHidden = state.layout === 'editor';
     applyLayout('preview');
     if (!wasHidden) refreshPreview();
@@ -418,7 +420,11 @@ window.receiveNative = (message) => {
     $('#app').inert = false;
     reloadButton.disabled = !message.hasFile;
     reloadButton.focus({preventScroll:true});
-    if (typeof message.text === 'string') {
+    if (message.source) {
+      setDiskSource(message.source);
+      find.contentChanged();
+      refreshPreview();
+    } else if (typeof message.text === 'string') {
       if (state.source || getText() !== message.text) {
         setSource(message.text, true);
         find.contentChanged();
@@ -434,7 +440,7 @@ window.receiveNative = (message) => {
   if(message.type==='preferences') {applyLanguage(message.language);state.horizontal=message.horizontal || 0.5;state.vertical=message.vertical || 0.5;applyTheme(message.theme);applyLayout(state.layout);}
   if(message.type==='language') applyLanguage(message.language);
   if(message.type==='theme') applyTheme(message.theme);
-  if(message.type==='layout') applyLayout(message.layout);
+  if(message.type==='layout' && !$('#app').inert) applyLayout(message.layout);
   if (message.type === 'requestContent') {
     if (state.source) state.source.snapshot().then(text => bridge('content', {text, action:message.action})).catch(() => {});
     else bridge('content', {text:getText(), action:message.action});

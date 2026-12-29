@@ -507,6 +507,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private let sourceQueue = DispatchQueue(label: "MarkdownRE.preview", qos: .userInitiated)
     private(set) var source: DocumentCache?
     private var openingSource: String?
+    private var reloading = false
     var text: String {
         get { (try? source?.materialize()) ?? buffer.text }
         set {
@@ -603,22 +604,40 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         return false
     }
 
-    private func reloadDocument() {
-        var result: [String: Any] = ["type": "reloadFinished", "hasFile": url != nil]
-        defer { send(result) }
-        guard let file = url, checkSync() else { return }
+    private func reloadDocument(previewOnly: Bool) {
+        let reply: [String: Any] = ["type": "reloadFinished", "hasFile": url != nil]
+        guard !reloading else { return }
+        guard let file = url, openingSource == nil, checkSync() else { send(reply); return }
         if isEdited {
             let alert = NSAlert()
             alert.messageText = tr("confirmReload")
             alert.addButton(withTitle: tr("cancel"))
             alert.addButton(withTitle: tr("reloadDocument"))
-            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            guard alert.runModal() == .alertSecondButtonReturn else { send(reply); return }
         }
+        if previewOnly && !isEdited && DocumentCache.eligible(file) {
+            reloading = true
+            sourceQueue.async { [weak self] in
+                let replacement = Result { try DocumentSource.read(file) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.ready else { return }
+                    self.reloading = false
+                    self.finishReload(replacement, reply: reply)
+                }
+            }
+        } else {
+            finishReload(Result { try DocumentSource.read(file, allowCache: false) }, reply: reply)
+        }
+    }
+    private func finishReload(_ replacement: Result<DocumentSource, Error>, reply: [String: Any]) {
+        var result = reply
         do {
-            setDocument(try DocumentSource.read(file, allowCache: false))
+            setDocument(try replacement.get())
             updateTitle()
-            result["text"] = text
+            if let source = source { result["source"] = ["id":source.id, "length":source.length] }
+            else { result["text"] = buffer.text }
         } catch { showError(error.localizedDescription) }
+        send(result)
     }
 
     func applyTheme(_ value: String) {
@@ -698,6 +717,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         guard let snapshot = source, snapshot.id == sourceID else { send(failure); return }
         let start = DocumentBuffer.number(message["start"]), length = DocumentBuffer.number(message["length"])
         if open {
+            guard !reloading else { send(failure); return }
             guard openingSource == nil else { return }
             openingSource = sourceID
         }
@@ -753,7 +773,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
         case "displayReady": showPreparedContent()
         case "openDocument": (NSApp.delegate as? AppDelegate)?.openDocument(nil)
-        case "reloadDocument": reloadDocument()
+        case "reloadDocument": reloadDocument(previewOnly: data["previewOnly"] as? Bool == true)
         case "saveDocument": _ = save()
         case "readSource": readSource(data, open: false)
         case "openSource": readSource(data, open: true)
@@ -812,7 +832,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         if panel.runModal() == .OK, let file = panel.url { exportPDF(to: file) }
     }
     func save(asNew: Bool = false) -> Bool {
-        guard checkSync() else { return false }
+        guard !reloading, checkSync() else { return false }
         var destination = url
         if destination == nil || asNew {
             let panel = NSSavePanel(); panel.nameFieldStringValue = url?.lastPathComponent ?? (tr("untitled") + ".md"); panel.canCreateDirectories = true

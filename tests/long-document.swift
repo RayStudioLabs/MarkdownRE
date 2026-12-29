@@ -93,6 +93,12 @@ guard reopened.source != nil && evaluate(reopened, "return document.querySelecto
     fail("Reopened file should start from a disk snapshot")
 }
 checkHeading(reopened, "First")
+let oldID = reopened.source?.id
+let refreshed = edited.replacingOccurrences(of: "# First", with: "# Refreshed")
+try (bom + Data(refreshed.utf8)).write(to:file, options:.atomic)
+guard evaluate(reopened, "document.querySelector('#reload-file').click(); return true") else { fail("Cannot refresh") }
+checkHeading(reopened, "Refreshed")
+guard reopened.source != nil && reopened.source?.id != oldID else { fail("Refresh lost the disk snapshot") }
 guard evaluate(reopened, """
     document.querySelector('#outline-toggle').click();
     const entry = [...document.querySelectorAll('.outline-entry')].find(e => e.textContent === 'Middle');
@@ -118,7 +124,7 @@ guard evaluate(reopened, """
     """) else { fail("Cannot search") }
 checkHeading(reopened, "Middle")
 guard reopened.source != nil, reopened.save(), reopened.source != nil,
-      try Data(contentsOf:file) == bom + Data(edited.utf8) else {
+      try Data(contentsOf:file) == bom + Data(refreshed.utf8) else {
     fail("Preview search or save materialized or modified the file")
 }
 guard evaluate(reopened, "document.querySelector('#find-close').click(); return true") else { fail("Cannot finish search") }
@@ -126,7 +132,7 @@ reopened.send(["type":"layout", "layout":"editor"])
 waitFor("editing the disk snapshot") {
     reopened.source == nil && evaluate(reopened, "return !!document.querySelector('.monaco-editor textarea') && !document.querySelector('#preview').dataset.source")
 }
-guard reopened.text == edited else { fail("Incomplete content on reopen") }
-try pasteAndSave(reopened, "📝 ", expected: "📝 " + edited)
+guard reopened.text == refreshed else { fail("Incomplete content on reopen") }
+try pasteAndSave(reopened, "📝 ", expected: "📝 " + refreshed)
 reopened.window.performClose(nil)
 print("PASS WKWebView 100,000 lines, undo/redo, byte-exact saves, disk reopen, bounded navigation, find and edit")
