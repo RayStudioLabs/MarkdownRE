@@ -50,7 +50,7 @@ function applyLanguage(value) {
 const initialTheme = normalizeTheme(window.__markdownREInitialTheme);
 const state = {layout:'preview', theme:initialTheme, horizontal:0.5, vertical:0.5, base:'', text:'', source:null, length:0, large:false, outlineOpen:false};
 let paged = null, editor = null, editorModule = null, editorPromise = null;
-let changing = false, syncFrame = 0;
+let changing = false, syncFrame = 0, smallSnapshot;
 
 // A disk document owns the complete text. Its Monaco model is always local
 // and must never be used as the content of a save or a full-text operation.
@@ -221,6 +221,7 @@ $('#source-retry').onclick = () => {
   } else diskError(null);
 };
 function makeDraft(text) {
+  smallSnapshot = null;
   const source = documentSource({id:'edit-' + Date.now() + '-' + ++draftNumber, length:text.length, promote:true},
     bridge, () => t('documentFailed'), diskError);
   source.book.scan(text,0);
@@ -229,6 +230,7 @@ function makeDraft(text) {
   $('#preview').dataset.source = 'disk';
   return source;
 }
+let limitNotice;
 function attach(source) {
   paged = new PagedEditor(editor, source, editorModule, $('#editor'), {
     changed(edits) {
@@ -245,19 +247,24 @@ function attach(source) {
       updateFormatButtons();
       schedulePreviewSync();
     },
+    limited() {
+      const notice = $('#source-limit');
+      notice.hidden = false;
+      clearTimeout(limitNotice);
+      limitNotice = setTimeout(() => { notice.hidden = true; }, 4000);
+    },
     failed:diskError, focus:input.focus
   });
   return paged;
 }
-function promotePaste(start, end, text) {
-  const original = editor.getValue();
+function promoteEditor(original = editor.getValue()) {
   const source = makeDraft(original);
   const page = attach(source);
   page.window = new EditorWindow(0, source.book.lines - 1, 0, original);
-  page.replace(start,end,text);
+  return page;
 }
 const input = pagedInput({getEditor:() => editor, getPaged:() => paged, bridge,
-  editing:() => state.layout !== 'preview' && !$('#app').inert, promote:promotePaste});
+  editing:() => state.layout !== 'preview' && !$('#app').inert, promote:promoteEditor});
 
 async function prepareEditor() {
   const module = await import('./editor.js');
@@ -279,6 +286,7 @@ async function prepareEditor() {
     editor = module.createEditor($('#editor'), themes[state.theme], frame ? frame.window.text : state.text);
     state.text = '';
     if (frame) attach(source).mount(frame);
+    else smallSnapshot = editor.getModel().createSnapshot();
     return editor;
   }
 }
@@ -299,7 +307,21 @@ function ensureEditor() {
         if (state.source) return;
         const beforeLength = state.length;
         const length = model.getValueLength();
-        setSize(length, isLargeDocument(length, model.getLineCount()));
+        if (isLargeDocument(length, model.getLineCount())) {
+          // Pasting is intercepted before Monaco, but typing Enter or using
+          // Replace All can cross the threshold too. Consume the pre-edit
+          // snapshot only once, so the transition itself remains undoable.
+          const parts = [];
+          for (let part; (part = smallSnapshot.read()) !== null;) parts.push(part);
+          const page = promoteEditor(parts.join(''));
+          const first = event.changes.at(-1);
+          page.anchor = page.head = first.rangeOffset + first.rangeLength;
+          page.needsReflow = true;
+          page.modelChanged(event);
+          return;
+        }
+        smallSnapshot = model.createSnapshot();
+        setSize(length, false);
         // Monaco supplies non-overlapping edits in descending UTF-16 order.
         // Very large replace-all operations are cheaper as a single snapshot.
         const edits = event.isFlush || event.isEolChange || event.changes.length > 512 ? null :
@@ -332,12 +354,14 @@ function setSize(length, large) {
   if (editor) editorModule.updateEditorSize(editor, large || !!state.source);
 }
 function releaseSource() {
+  smallSnapshot = null;
   paged?.dispose();
   paged = null;
   state.source?.close();
   state.source = null;
   input.focus();
   $('#source-failure').hidden = true;
+  $('#source-limit').hidden = true;
   $('#save-file').disabled = false;
 }
 function disposeEditor() {
@@ -365,6 +389,7 @@ function setSource(text, preserveSelection = false) {
   changing = true;
   try {
     editorModule.setEditorText(editor, text);
+    smallSnapshot = editor.getModel().createSnapshot();
     if (selection) { editor.setSelection(selection); editor.setScrollTop(scrollTop); }
   } finally { changing = false; }
 }

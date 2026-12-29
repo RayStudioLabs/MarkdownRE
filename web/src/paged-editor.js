@@ -15,7 +15,7 @@ export async function firstWindow(source, cursor = 0) {
 }
 
 export class PagedEditor {
-  constructor(editor, source, module, container, {changed, windowChanged, failed, focus}) {
+  constructor(editor, source, module, container, {changed, windowChanged, failed, focus, limited}) {
     this.editor = editor;
     this.model = editor.getModel();
     this.container = container;
@@ -26,6 +26,7 @@ export class PagedEditor {
     this.windowChanged = windowChanged;
     this.failed = failed;
     this.focus = focus;
+    this.limited = limited;
     this.zones = [];
     this.anchor = this.head = 0;
     this.request = 0;
@@ -40,7 +41,22 @@ export class PagedEditor {
       if (this.installing || !this.window || this.busy) return;
       this.selectionChanged(e);
     }));
+    this.disposables.push(editor.onMouseUp(e => {
+      // Clicking the same projected position as an off-screen caret may
+      // produce no selection-change event. A scrollbar release has no text target.
+      if (this.outside && this.ready && e.target.position && e.target.element?.closest('.view-lines') &&
+          this.editor.getSelection().isEmpty()) this.selectionChanged({selection:this.editor.getSelection()});
+    }));
     this.disposables.push(editor.onDidLayoutChange(() => this.schedule()));
+    // Monaco can coalesce a thousand local indentation operations into
+    // one whole-window edit. Only a real typing gesture may replace a
+    // logical selection extending beyond the currently mounted text.
+    if (editor.onWillType && editor.onDidType) {
+      this.disposables.push(editor.onWillType(() => {
+        this.restoreCaret();
+        this.inserting = true;
+      }), editor.onDidType(() => { this.inserting = false; }));
+    }
     this.disposables.push(editor.onDidCompositionStart(() => {
       this.composing = true;
       this.book.typing = null;
@@ -56,7 +72,9 @@ export class PagedEditor {
   get outside() { return !!this.window && !this.window.covers(...this.selection); }
   get topRow() { return Math.max(0, Math.floor(this.editor.getScrollTop() / this.height)); }
   get visibleLine() { return this.rows ? this.rows.line(this.topRow) + 1 : 1; }
-  get ready() { return !!this.window && !this.disposed && !this.busy; }
+  get ready() {
+    return !!this.window && !this.disposed && !this.busy && !this.source.error && this.displayVersion === this.source.version;
+  }
   mount({window, rows}, cursor = 0, reset = false) {
     this.head = this.anchor = clamp(cursor, 0, this.book.length);
     this.rows = rows;
@@ -73,7 +91,7 @@ export class PagedEditor {
     this.module.pagedOptions(this.editor, null);
     for (const key of ['source','start','end','firstLine','lines','modelUnits','version']) delete this.container.dataset[key];
     this.container.removeAttribute('aria-busy');
-    this.window = null;
+    this.window = this.parked = null;
   }
   loading(flag) {
     if (this.busy === flag) return;
@@ -104,6 +122,7 @@ export class PagedEditor {
   }
   annotate() {
     const {start, end, first} = this.window;
+    this.displayVersion = this.source.version;
     Object.assign(this.container.dataset, {start, end, firstLine:this.rows.line(first) + 1,
       lines:this.book.lines, modelUnits:this.model.getValueLength(), version:this.source.version});
   }
@@ -122,6 +141,23 @@ export class PagedEditor {
     this.editor.setSelection({selectionStartLineNumber:a.lineNumber, selectionStartColumn:a.column,
       positionLineNumber:b.lineNumber, positionColumn:b.column});
   }
+  // Scrolling moves the projection without moving the logical selection.
+  // Pin at most one additional bounded window so that typing after scrolling
+  // can return to the original caret synchronously, before Monaco handles it.
+  parkCaret(next) {
+    if (next.covers(this.head)) { this.parked = null; return; }
+    if (this.window.covers(this.head) && this.model.getValueLength() <= windowUnits) {
+      this.window.text = this.model.getValue();
+      this.parked = {window:this.window, version:this.source.version};
+    }
+  }
+  restoreCaret() {
+    const parked = this.parked;
+    if (!this.ready || !parked || this.source.error || parked.version !== this.source.version ||
+        this.window.covers(this.head) || !parked.window.covers(this.head)) return;
+    this.request++;
+    this.apply(parked.window, this.center(this.head));
+  }
   apply(window, top, reset = true) {
     const editor = this.editor;
     this.installing = true;
@@ -129,6 +165,7 @@ export class PagedEditor {
       const left = editor.getScrollLeft();
       this.removeZones();
       this.window = window;
+      if (window.covers(this.head) || this.parked?.version !== this.source.version) this.parked = null;
       this.needsReflow = false;
       this.readFailed = false;
       if (reset) this.module.setEditorText(editor, window.text);
@@ -148,13 +185,13 @@ export class PagedEditor {
   selectionChanged(event) {
     const selection = event.selection;
     const a = this.global(selection.getSelectionStart()), b = this.global(selection.getPosition());
-    if (this.outside && event.source === 'mouse' && !selection.isEmpty() &&
-        (a === this.window.start || a === this.window.end)) {
+    if (this.outside && !selection.isEmpty() && a === this.window.global(this.window.local(this.anchor))) {
       this.head = b;
     } else {
       this.anchor = a;
       this.head = b;
     }
+    if (this.window.covers(this.head)) this.parked = null;
     // Bring both sides of the caret into the model before the next arrow,
     // backspace or delete reaches the end of this temporary window.
     if (this.selection[0] === this.selection[1]) this.schedule();
@@ -171,7 +208,10 @@ export class PagedEditor {
       if (this.needsReflow || (top < first + margin && first > 0) ||
           (top + visible > last - margin && last + 1 < this.rows.count)) {
         const row = Math.min(this.rows.count - 1, top + Math.floor(visible / 2));
-        const area = this.rows.plan(row);
+        let area = this.rows.plan(row);
+        // A portrait viewport can be taller than a full window of very long
+        // rows. Never issue an endless series of reads that omit its top.
+        if (area.first > top) area = this.rows.plan(top);
         if (this.needsReflow || area.first !== first || area.last !== last) this.load(area, null);
       }
     };
@@ -187,7 +227,9 @@ export class PagedEditor {
       const raw = await this.rows.read(this.source, area);
       if (this.disposed || request !== this.request || version !== this.source.version || !current()) return false;
       if (moving && (this.composing || this.topRow < area.first || this.topRow > area.last)) return false;
-      this.apply(this.rows.project(area, raw), moving ? this.editor.getScrollTop() : top);
+      const next = this.rows.project(area, raw);
+      if (moving) this.parkCaret(next);
+      this.apply(next, moving ? this.editor.getScrollTop() : top);
       return true;
     } catch (error) {
       if (this.disposed || request !== this.request || version !== this.source.version) return false;
@@ -202,7 +244,12 @@ export class PagedEditor {
         this.moving = null;
         if (!this.readFailed) this.schedule();
       }
-      if (!this.disposed && request === this.request && !moving && this.busy && !this.readFailed) this.loading(false);
+      if (!this.disposed && request === this.request && !moving && this.busy && !this.readFailed) {
+        // Cancelling a search can supersede the mandatory read after undo
+        // or replacement. Stay locked until the current version is visible.
+        if (this.displayVersion !== this.source.version) this.reloadAt(this.head);
+        else this.loading(false);
+      }
     }
   }
   async reveal(start, end, current = () => true, anchor = start) {
@@ -227,6 +274,15 @@ export class PagedEditor {
       this.windowChanged();
     }
   }
+  rejectLocalEdit() {
+    this.limited();
+    this.displayVersion = -1;
+    this.loading(true);
+    const request = ++this.request;
+    queueMicrotask(() => {
+      if (!this.disposed && this.request === request) this.reloadAt(this.head);
+    });
+  }
   // Regular typing is already reflected in Monaco. Translate its local
   // offsets once, then leave the model, composition and caret untouched.
   modelChanged(event) {
@@ -237,14 +293,19 @@ export class PagedEditor {
     }
     const previous = this.window;
     const [a, b] = this.selection;
-    const remoteSelection = this.outside && event.changes.length === 1;
+    const remoteSelection = this.outside;
+    if (remoteSelection) {
+      const change = event.changes[0];
+      if ((!this.inserting && !this.composing) || event.changes.length !== 1 ||
+          change.rangeOffset !== previous.local(a) || change.rangeOffset + change.rangeLength !== previous.local(b)) {
+        this.rejectLocalEdit();
+        return;
+      }
+    }
     const edits = event.changes.map(change => {
+      if (remoteSelection) return {rangeOffset:a, rangeLength:b-a, text:change.text};
       const start = previous.global(change.rangeOffset);
       const end = previous.global(change.rangeOffset + change.rangeLength);
-      if (remoteSelection && change.rangeOffset === previous.local(a) &&
-          change.rangeOffset + change.rangeLength === previous.local(b)) {
-        return {rangeOffset:a, rangeLength:b-a, text:change.text};
-      }
       return {rangeOffset:start, rangeLength:end-start, text:change.text};
     });
     if (!edits.length) return;
@@ -262,7 +323,10 @@ export class PagedEditor {
     const hadSeparators = previous.cuts.length > 0;
     previous.shift(event.changes);
     if (remoteSelection) {
-      previous.start = Math.min(a, previous.start);
+      // Some accessibility and IME insertions arrive with no keydown. During
+      // a synchronous burst keep the clamped cursor mapped to the real offset
+      // until the scheduled read can restore its surrounding text.
+      previous.start = a > previous.end ? a - (previous.end - previous.start) : Math.min(a, previous.start);
       previous.first = this.rows.row(previous.start);
     }
     previous.end = previous.start + size - previous.cuts.length;
@@ -300,6 +364,19 @@ export class PagedEditor {
     } else {
       void this.load(area, top);
     }
+  }
+  paste(edits) {
+    const first = edits.at(-1);
+    const end = first.rangeOffset + first.rangeLength;
+    if (edits.length === 1) return this.replace(first.rangeOffset, end, first.text);
+    const cursor = first.rangeOffset + first.text.length;
+    this.source.change(edits, {before:end, after:cursor});
+    this.request++;
+    this.rows = new EditorRows(this.book);
+    this.anchor = this.head = cursor;
+    this.reloadAt(cursor);
+    this.changed(edits);
+    return true;
   }
   replace(start, end, text, cursor) {
     if (this.disposed || this.source.error || !this.book.ready) return false;
@@ -361,7 +438,7 @@ export class PagedEditor {
     return false;
   }
   keydown(event) {
-    if (event.isComposing || this.composing || event.altKey) return false;
+    if (this.composing) return false;
     const {key, shiftKey} = event, command = event.metaKey || event.ctrlKey;
     if (command && key.toLowerCase() === 'z') return this.command(shiftKey ? 'redo' : 'undo');
     if (command && key.toLowerCase() === 'y') return this.command('redo');
@@ -372,6 +449,23 @@ export class PagedEditor {
     if (command && (key === 'Home' || key === 'End' || (event.metaKey && (key === 'ArrowUp' || key === 'ArrowDown')))) {
       const offset = key === 'Home' || key === 'ArrowUp' ? 0 : this.book.length;
       void this.reveal(offset, offset, () => true, shiftKey ? this.anchor : offset);
+      return true;
+    }
+    if (!command && !['Alt','Meta','Control','Shift','Escape'].includes(key) ||
+        ['Delete','Backspace','ArrowDown','ArrowUp','ArrowLeft','ArrowRight'].includes(key)) this.restoreCaret();
+    if (event.isComposing || event.altKey) return false;
+    if (this.outside && a !== b && (key === 'Tab' || (command && (key === '[' || key === ']')))) {
+      this.limited();
+      return true;
+    }
+    if (this.outside && a !== b && key === 'Enter' && !command) return this.replace(a, b, '\n');
+    if (!command && shiftKey && key.startsWith('Arrow') && !this.window.covers(this.head)) {
+      // Select All can leave its active end thousands of rows beyond the
+      // mounted area. Extend the selection from that end, not the view edge.
+      const head = this.head;
+      this.reveal(head, head, () => true, this.anchor).then(range => {
+        if (range && this.ready) this.editor.trigger('keyboard', 'cursor' + key.slice(5) + 'Select', null);
+      });
       return true;
     }
     if (this.outside && a !== b && (key === 'Delete' || key === 'Backspace')) return this.replace(a,b,'');

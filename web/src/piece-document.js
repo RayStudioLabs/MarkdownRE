@@ -44,8 +44,11 @@ class Newlines {
   sort() {
     this.values.subarray(0, this.size).sort();
     this.longLines.length = 0;
-    for (let i = 0; i < this.size; i++) {
-      if (this.values[i] - (i ? this.values[i-1] : -1) - 1 > rowWidth) this.longLines.push(i);
+    // Multi-cursor paste may reuse one physical range more than once.
+    const count = this.size;
+    this.size = 0;
+    for (let i = 0; i < count; i++) {
+      if (!this.size || this.values[i] !== this.values[this.size-1]) this.add(this.values[i]);
     }
   }
   before(offset) {
@@ -146,15 +149,19 @@ export class PieceDocument {
   change(changes, {group = false, now = Date.now(), before, after} = {}) {
     if (!this.ready || !changes.length) throw new Error('Document index not ready');
     const pieces = [], parts = [];
+    const shared = changes.length > 1 && changes[0].text?.length >= 1024 &&
+      changes.every(edit => edit.text === changes[0].text);
     let cursor = 0, added = 0, delta = 0;
     for (let i = changes.length - 1; i >= 0; i--) {
       const {rangeOffset:start, rangeLength:size, text} = changes[i];
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(size) || start < cursor || size < 0 ||
           start + size > this.length || typeof text !== 'string' || text.includes('\r')) throw new RangeError('Invalid edit');
       this.appendRange(pieces, cursor, start);
-      pushPair(pieces, this.tail + added, text.length);
-      parts.push(text);
-      added += text.length;
+      pushPair(pieces, shared ? this.tail : this.tail + added, text.length);
+      if (!shared || !parts.length) {
+        parts.push(text);
+        added += text.length;
+      }
       delta += text.length - size;
       cursor = start + size;
     }

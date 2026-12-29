@@ -1,5 +1,31 @@
 import {isLargeText, isLargeDocument} from './document-size.js';
 
+// Leave ordinary pastes to Monaco. For multiple cursors, spread one input
+// line per selection when their counts match, otherwise paste at each cursor.
+export function pasteEdits(model, selections, page, text) {
+  if (page?.outside) {
+    const [start, end] = page.selection;
+    return [{rangeOffset:start, rangeLength:end-start, text}];
+  }
+  const count = selections.length;
+  const lines = count > 1 ? (text.endsWith('\n') ? text.slice(0,-1) : text).split('\n', count+1) : null;
+  const spread = lines?.length === count;
+  const large = isLargeText(text);
+  const breaks = spread || large ? 0 : text.split('\n').length - 1;
+  let size = model.getValueLength(), rows = model.getLineCount();
+  const offset = p => page ? page.global(p) : model.getOffsetAt(p);
+  const changes = selections.map((selection, i) => {
+    const start = offset(selection.getStartPosition()), end = offset(selection.getEndPosition());
+    const insert = spread ? lines[i] : text;
+    size += insert.length - (end - start);
+    rows += breaks - (selection.endLineNumber - selection.startLineNumber);
+    return {rangeOffset:start, rangeLength:end-start, text:insert};
+  });
+  const needed = page ? text.length * count >= 4096 || breaks * count >= 64 : isLargeDocument(size,rows);
+  if (!large && !needed) return;
+  return changes.sort((a,b) => b.rangeOffset - a.rangeOffset);
+}
+
 // These listeners precede Monaco's clipboard and key handlers. Commands in
 // the find/replace fields and selections in the preview stay native.
 export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
@@ -24,27 +50,30 @@ export function pagedInput({getEditor, getPaged, editing, bridge, promote}) {
   document.addEventListener('keydown', event => {
     if (targetsEditor(event) && getPaged()?.keydown(event)) prevent(event);
   }, true);
+  for (const type of ['beforeinput','compositionstart']) document.addEventListener(type, event => {
+    if (!targetsEditor(event)) return;
+    const page = getPaged();
+    page?.restoreCaret();
+    if (page && event.inputType === 'insertText') {
+      page.inserting = true;
+      queueMicrotask(() => { page.inserting = false; });
+    }
+  }, true);
   for (const type of ['copy','cut']) document.addEventListener(type, event => {
     if (targetsEditor(event) && getPaged()?.command(type)) prevent(event);
   }, true);
   document.addEventListener('paste', event => {
     const editor = getEditor();
-    if (!editor || !targetsEditor(event) || !event.clipboardData || editor.getSelections().length !== 1) return;
+    if (!editor || !targetsEditor(event) || !event.clipboardData) return;
     const text = event.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n');
     if (!text) return;
-    const model = editor.getModel(), selection = editor.getSelection();
-    let paged = getPaged();
-    if (!paged) {
-      const start = model.getOffsetAt(selection.getStartPosition()), end = model.getOffsetAt(selection.getEndPosition());
-      const lines = model.getLineCount() - (selection.endLineNumber - selection.startLineNumber);
-      if (!isLargeText(text) && !isLargeDocument(model.getValueLength() - (end-start) + text.length,
-          lines + text.split('\n').length - 1)) return;
-      prevent(event);
-      promote(start, end, text);
-    } else if (paged.ready && (paged.outside || text.length >= 4096 || text.split('\n').length > 64)) {
-      prevent(event);
-      paged.replace(...paged.selection, text);
-    }
+    const page = getPaged();
+    if (page && !page.ready) { prevent(event); return; }
+    const changes = pasteEdits(editor.getModel(), editor.getSelections(), page, text);
+    if (!changes) return;
+    prevent(event);
+    if (page) page.paste(changes);
+    else promote().paste(changes);
   }, true);
   function nativeEdit(command) {
     const editor = getEditor(), paged = getPaged();

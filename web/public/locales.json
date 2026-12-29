@@ -158,7 +158,8 @@
     "confirmReload": "Discard unsaved changes and reload this document from disk?",
     "largeDocument": "Long document",
     "largeDocumentHint": "The editor and preview load as you scroll. Find searches the entire Markdown source.",
-    "sourceRetry": "Retry"
+    "sourceRetry": "Retry",
+    "sourceLimit": "This command requires a smaller selection. The document is unchanged."
   },
   "zh-Hans": {
     "dragTabs": "拖到另一窗口以移动全部标签页",
@@ -319,7 +320,8 @@
     "confirmReload": "放弃未保存的修改，重新加载磁盘上的文档吗？",
     "largeDocument": "长文模式",
     "largeDocumentHint": "编辑和预览随滚动分段加载，查找覆盖整篇 Markdown 源文。",
-    "sourceRetry": "重试"
+    "sourceRetry": "重试",
+    "sourceLimit": "此操作需要缩小选区，文档未改动。"
   },
   "zh-Hant": {
     "dragTabs": "拖到另一個視窗以移動所有分頁",
@@ -480,7 +482,8 @@
     "confirmReload": "要放棄未儲存的修改，重新載入磁碟上的文件嗎？",
     "largeDocument": "長文模式",
     "largeDocumentHint": "編輯和預覽隨捲動分段載入，搜尋涵蓋整篇 Markdown 原文。",
-    "sourceRetry": "重試"
+    "sourceRetry": "重試",
+    "sourceLimit": "此操作需要縮小選取範圍，文件未變更。"
   },
   "de": {
     "dragTabs": "Alle Tabs in ein anderes Fenster ziehen",
@@ -641,7 +644,8 @@
     "confirmReload": "Ungespeicherte Änderungen verwerfen und die Datei neu laden?",
     "largeDocument": "Langes Dokument",
     "largeDocumentHint": "Editor und Vorschau laden beim Scrollen. Die Suche durchsucht den gesamten Markdown-Quelltext.",
-    "sourceRetry": "Wiederholen"
+    "sourceRetry": "Wiederholen",
+    "sourceLimit": "Wählen Sie für diesen Befehl weniger Text aus. Das Dokument ist unverändert."
   },
   "fr": {
     "dragTabs": "Faire glisser tous les onglets vers une autre fenêtre",
@@ -802,7 +806,8 @@
     "confirmReload": "Abandonner les modifications non enregistrées et recharger le fichier ?",
     "largeDocument": "Document long",
     "largeDocumentHint": "L’éditeur et l’aperçu chargent le texte au défilement. La recherche couvre tout le code source Markdown.",
-    "sourceRetry": "Réessayer"
+    "sourceRetry": "Réessayer",
+    "sourceLimit": "Sélectionnez moins de texte pour cette commande. Le document est inchangé."
   },
   "es": {
     "dragTabs": "Arrastra todas las pestañas a otra ventana",
@@ -963,7 +968,8 @@
     "confirmReload": "¿Descartar los cambios sin guardar y volver a cargar el archivo?",
     "largeDocument": "Documento largo",
     "largeDocumentHint": "El editor y la vista previa cargan el texto al desplazarte. La búsqueda abarca todo el código Markdown.",
-    "sourceRetry": "Reintentar"
+    "sourceRetry": "Reintentar",
+    "sourceLimit": "Selecciona menos texto para este comando. El documento no se ha modificado."
   },
   "ja": {
     "dragTabs": "すべてのタブを別のウインドウにドラッグ",
@@ -1124,7 +1130,8 @@
     "confirmReload": "未保存の変更を破棄して、ディスクから書類を再読み込みしますか？",
     "largeDocument": "長文モード",
     "largeDocumentHint": "編集画面とプレビューはスクロールに合わせて読み込みます。検索対象は Markdown の全文です。",
-    "sourceRetry": "再試行"
+    "sourceRetry": "再試行",
+    "sourceLimit": "この操作には選択範囲を小さくしてください。文書は変更されていません。"
   },
   "ko": {
     "dragTabs": "모든 탭을 다른 창으로 드래그",
@@ -1285,7 +1292,8 @@
     "confirmReload": "저장하지 않은 변경 사항을 버리고 디스크에서 문서를 다시 불러올까요?",
     "largeDocument": "긴 문서",
     "largeDocumentHint": "편집기와 미리보기는 스크롤에 따라 로드됩니다. 검색은 Markdown 원문 전체에서 수행됩니다.",
-    "sourceRetry": "다시 시도"
+    "sourceRetry": "다시 시도",
+    "sourceLimit": "이 명령을 사용하려면 선택 영역을 줄이세요. 문서가 변경되지 않았습니다."
   },
   "pt-BR": {
     "dragTabs": "Arraste todas as abas para outra janela",
@@ -1446,7 +1454,8 @@
     "confirmReload": "Descartar as alterações não salvas e recarregar o documento do disco?",
     "largeDocument": "Documento longo",
     "largeDocumentHint": "O editor e a prévia carregam o texto durante a rolagem. A pesquisa abrange todo o texto Markdown.",
-    "sourceRetry": "Tentar novamente"
+    "sourceRetry": "Tentar novamente",
+    "sourceLimit": "Selecione menos texto para este comando. O documento não foi alterado."
   },
   "it": {
     "dragTabs": "Trascina tutte le schede in un’altra finestra",
@@ -1607,6 +1616,7 @@
     "confirmReload": "Scartare le modifiche non salvate e ricaricare il documento dal disco?",
     "largeDocument": "Documento lungo",
     "largeDocumentHint": "L’editor e l’anteprima caricano il testo durante lo scorrimento. La ricerca include tutto il sorgente Markdown.",
-    "sourceRetry": "Riprova"
+    "sourceRetry": "Riprova",
+    "sourceLimit": "Seleziona meno testo per questo comando. Il documento non è stato modificato."
   }
 }

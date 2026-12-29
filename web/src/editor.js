@@ -12,7 +12,8 @@ export const lineHeight = editor => editor.getOption(monaco.editor.EditorOption.
 export function pagedOptions(editor, lineNumbers, count = 0) {
   editor.updateOptions({
     lineNumbers:lineNumbers || 'on',
-    lineNumbersMinChars:Math.max(5, String(count).length),
+    lineNumbersMinChars:Math.max(5, String(count).length + 1),
+    scrollbar:{vertical:lineNumbers ? 'visible' : 'auto'},
     folding:!lineNumbers,
     wordWrap:lineNumbers ? 'off' : 'on',
     readOnly:false,

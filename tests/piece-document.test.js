@@ -111,3 +111,19 @@ test('typing over a selection and successive IME candidates each undo as one ges
   verify('xy',book.history('undo').change);
   verify('abc',book.history('undo').change);
 });
+
+test('multi-cursor paste writes one physical copy and restores repeated logical ranges', () => {
+  const {book, verify} = fixture('A\nB');
+  const paste = '多处😀\n'.repeat(3000);
+  const expected = paste + 'A\n' + paste + 'B';
+  const packet = book.change([edit(2,0,paste), edit(0,0,paste)]);
+  assert.equal(packet.append, paste);
+  verify(expected, packet);
+  const reopened = new PieceDocument({length:book.length, version:book.version, pieces:book.pieces, tail:book.tail});
+  reopened.scan(expected.slice(0,paste.length+22),0);
+  reopened.scan(expected.slice(paste.length+22),paste.length+22);
+  assert.equal(reopened.lines,book.lines);
+  for (let i = 0; i < book.lines; i++) assert.equal(reopened.offsetAt(i),book.offsetAt(i));
+  verify('A\nB',book.history('undo').change);
+  verify(expected,book.history('redo').change);
+});
