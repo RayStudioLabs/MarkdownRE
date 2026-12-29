@@ -300,10 +300,12 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
     func closeTab(_ doc: DocumentWindow) {
         guard tabs.contains(doc) else { return }
         if tabs.count == 1 { window.performClose(nil); return }
-        if doc.isEdited { doc.show() }
-        guard doc.confirmClose() else { return }
-        remove([doc])
-        doc.dispose()
+        DocumentWindow.afterEdits([doc], closing:true) {
+            guard self.tabs.contains(doc), DocumentWindow.confirmClosing([doc]) else { return false }
+            self.remove([doc])
+            doc.dispose()
+            return true
+        }
     }
 
     func transfer(_ doc: DocumentWindow, all: Bool, to destination: DocumentGroup) {
@@ -395,11 +397,13 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        for doc in tabs where doc.isEdited {
-            doc.show()
-            if !doc.confirmClose() { return false }
-        }
-        return true
+        let closing = tabs
+        return DocumentWindow.afterEdits(closing, closing:true, deferred: { approved in
+            // close() bypasses windowShouldClose, which already ran here.
+            if approved { sender.close() }
+        }) {
+            self.tabs == closing && DocumentWindow.confirmClosing(closing) && self.tabs == closing
+        } ?? false
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -517,6 +521,10 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private var copyRequest: Int?
     private var sourceFocused = false
     private var sourceHistory = false
+    private var editorActive = false
+    private var commandPending = false
+    private var changedAfterCheckpoint = false
+    private var checkpoint: (token: String, reply: (Bool) -> Void)?
     private var reloading = false
     private var changedDuringReload = false
     var text: String {
@@ -697,6 +705,8 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     func updateTitle() { group.refresh() }
     func send(_ message: [String:Any], completion: ((Bool) -> Void)? = nil) {
         guard ready, let data = try? JSONSerialization.data(withJSONObject:message), let json = String(data:data,encoding:.utf8) else { completion?(false); return }
+        // Entering the editor can itself still be queued in WebKit.
+        if message["type"] as? String == "layout", message["layout"] as? String != "preview" { editorActive = true }
         web.evaluateJavaScript("window.receiveNative(\(json))") { _, error in
             if let error = error { NSLog("Web bridge: %@",error.localizedDescription) }
             completion?(error == nil)
@@ -812,6 +822,11 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, let data = message.body as? [String:Any], let type = data["type"] as? String else { return }
+        // A delayed mutation (e.g. a cut awaiting the clipboard) can arrive
+        // while a different tab is still confirming its edits. Cancel closing.
+        if commandPending, checkpoint == nil, type == "editSource" || type == "changed" || type == "editorActive" {
+            changedAfterCheckpoint = true
+        }
         switch type {
         case "ready": ready = true; loadIntoWeb(); if group.selected === self { group.refresh() }
         case "tab":
@@ -826,7 +841,21 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         case "displayReady": showPreparedContent()
         case "openDocument": (NSApp.delegate as? AppDelegate)?.openDocument(nil)
         case "reloadDocument": reloadDocument()
-        case "saveDocument": _ = save()
+        case "saveDocument": if !commandPending { _ = save() }
+        case "editorActive": editorActive = data["active"] as? Bool == true
+        case "content":
+            guard let check = checkpoint, data["action"] as? String == check.token else { return }
+            checkpoint = nil
+            if let failed = rejectedEdit {
+                // confirmClose still allows an explicit discard. checkSync
+                // blocks saving until the rejected writes have been retried.
+                check.reply(data["sourceId"] as? String == failed.id && DocumentCache.integer(data["version"]) == failed.through)
+            } else if let cache = source {
+                check.reply(data["sourceId"] as? String == cache.id && DocumentCache.integer(data["version"]) == cache.version)
+            } else {
+                // Earlier 'changed' messages already updated the buffer.
+                check.reply(data["sourceId"] == nil && data["text"] is NSString)
+            }
         case "readSource": readSource(data)
         case "copySource": copySource(data)
         case "editSource": editSource(data)
@@ -890,6 +919,95 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let file = panel.url { exportPDF(to: file) }
     }
+
+    // Native commands can overtake a paste still executing in the WebContent
+    // process. Its content reply uses the same ordered channel as edits.
+    // Query all live editors in parallel, including apparently clean ones.
+    // A nil result means AppKit must wait for the deferred continuation.
+    @discardableResult
+    fileprivate static func afterEdits(_ documents: [DocumentWindow], closing: Bool = false,
+                                       deferred: @escaping (Bool) -> Void = { _ in },
+                                       perform: @escaping () -> Bool) -> Bool? {
+        guard !documents.contains(where: { $0.commandPending }) else { return false }
+        documents.forEach {
+            $0.commandPending = true
+            $0.changedAfterCheckpoint = false
+        }
+        let editors = documents.filter { $0.ready && $0.editorActive }
+        guard !editors.isEmpty else {
+            defer { documents.forEach { $0.commandPending = false } }
+            return perform()
+        }
+        let token = UUID().uuidString
+        var waiting = Set(editors.map(\.id))
+        var timeout: Timer?
+        func finish(failed: DocumentWindow?) {
+            guard let timer = timeout else { return }
+            timeout = nil
+            timer.invalidate()
+            editors.forEach { $0.checkpoint = nil }
+            // Leave the script handler before opening any modal dialogs.
+            // AppKit runs only its modal panel mode while quitting.
+            RunLoop.main.perform(inModes: [.default, .modalPanel]) {
+                if let failed = failed, failed.ready { failed.showError(tr("editorUnresponsive")) }
+                let approved = failed == nil && editors.allSatisfy(\.ready) && perform()
+                deferred(approved)
+                documents.forEach { $0.commandPending = false }
+                if closing {
+                    for doc in editors where doc.ready {
+                        doc.web.evaluateJavaScript("window.__markdownREClosing?.resume('\(token)')")
+                    }
+                }
+            }
+        }
+        let timer = Timer(timeInterval: 15, repeats: false) { _ in
+            finish(failed: editors.first { waiting.contains($0.id) })
+        }
+        timeout = timer
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        for doc in editors {
+            doc.checkpoint = (token, { matched in
+                guard matched else { finish(failed:doc); return }
+                waiting.remove(doc.id)
+                if waiting.isEmpty { finish(failed:nil) }
+            })
+            // Freeze only closing editors. Resume the same element on cancel
+            // without interfering with a reload that already owns inert.
+            doc.web.callAsyncJavaScript("""
+                const app = document.getElementById('app');
+                if (closing && app && !app.inert) {
+                    const focus = document.activeElement;
+                    window.__markdownREClosing = {resume(id) {
+                        if (id !== token) return;
+                        delete window.__markdownREClosing;
+                        app.inert = false;
+                        focus?.focus({preventScroll:true});
+                    }};
+                    app.inert = true;
+                }
+                window.receiveNative({type:'requestContent', action:token});
+                """, arguments:["closing":closing, "token":token], in:nil, in:.page) { [weak doc] result in
+                guard let doc = doc, let check = doc.checkpoint, check.token == token else { return }
+                if case .failure = result { check.reply(false) }
+            }
+        }
+        return nil
+    }
+
+    fileprivate static func confirmClosing(_ documents: [DocumentWindow]) -> Bool {
+        guard !documents.contains(where: \.changedAfterCheckpoint) else { return false }
+        for doc in documents where doc.isEdited {
+            doc.show()
+            if !doc.confirmClose() { return false }
+        }
+        return !documents.contains(where: \.changedAfterCheckpoint)
+    }
+
+    func requestSave(asNew: Bool = false) {
+        Self.afterEdits([self]) { self.save(asNew:asNew) }
+    }
+
     func save(asNew: Bool = false) -> Bool {
         guard !reloading, checkSync() else { return false }
         var destination = url
@@ -1127,7 +1245,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func application(_ application: NSApplication, open urls: [URL]) { for url in urls { open(url) } }
     func application(_ sender: NSApplication, openFile filename: String) -> Bool { open(URL(fileURLWithPath:filename)); return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { for doc in windows where doc.isEdited { doc.show(); if !doc.confirmClose() { return .terminateCancel } }; return .terminateNow }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let closing = windows
+        let decision = DocumentWindow.afterEdits(closing, closing:true, deferred: { approved in
+            sender.reply(toApplicationShouldTerminate:approved)
+        }) {
+            self.windows == closing && DocumentWindow.confirmClosing(closing) && self.windows == closing
+        }
+        guard let approved = decision else { return .terminateLater }
+        return approved ? .terminateNow : .terminateCancel
+    }
     weak var lastGroup: DocumentGroup?
     var active: DocumentWindow? { (NSApp.keyWindow?.delegate as? DocumentGroup)?.selected }
     func open(_ url: URL?) {
@@ -1176,8 +1303,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func newDocument(_ sender: Any?) { open(nil) }
     @objc func openDocument(_ sender: Any?) { let p=NSOpenPanel();p.allowedContentTypes=[.plainText];p.allowsMultipleSelection=true;if p.runModal() == .OK { p.urls.forEach { open($0) } } }
     @objc func openRecent(_ sender: NSMenuItem) { guard let path=sender.representedObject as? String else{return}; if FileManager.default.fileExists(atPath:path) { open(URL(fileURLWithPath:path)) } else { let a=NSAlert();a.messageText=tr("missingFile");a.informativeText=path;a.addButton(withTitle:tr("removeRecent"));a.addButton(withTitle:tr("cancel"));if a.runModal() == .alertFirstButtonReturn {preferences.set(recents.filter{$0 != path},forKey:"recent");updateRecent()} } }
-    @objc func save(_ sender: Any?) { _ = active?.save() }
-    @objc func saveAs(_ sender: Any?) { _ = active?.save(asNew:true) }
+    @objc func save(_ sender: Any?) { active?.requestSave() }
+    @objc func saveAs(_ sender: Any?) { active?.requestSave(asNew:true) }
     @objc func exportPDF(_ sender: Any?) { active?.choosePDFExport() }
     @objc func setDefaultMarkdownApplication(_ sender: Any?) {
         guard let markdown = UTType(filenameExtension: "md") else {
