@@ -20,7 +20,7 @@ function replacement(template, match) {
   });
 }
 
-export function setupFind({getEditor, getLayout, translate}) {
+export function setupFind({getEditor, getLayout, translate, getPages, getText}) {
   const panel = byId('find-panel'), preview = byId('preview'), query = byId('find-query');
   const toggle = byId('toggle-replace'), row = byId('replace-row'), field = byId('replace-value');
   const openButton = byId('open-find'), count = byId('find-count');
@@ -55,10 +55,15 @@ export function setupFind({getEditor, getLayout, translate}) {
     clearHighlight();
     const hit = active();
     if (!hit || getLayout() === 'editor' || !previewCurrent) return;
-    domIndex ||= indexPreview(preview);
-    const offsets = getLayout() === 'preview' ? [hit.start, hit.end] : visibleOffsets(spans, hit.start, hit.end);
-    const range = offsets && domIndex.range(...offsets);
-    let rect;
+    const pages = getPages();
+    let range, rect;
+    if (pages) {
+      range = pages.range(hit, scroll);
+    } else {
+      domIndex ||= indexPreview(preview);
+      const offsets = getLayout() === 'preview' ? [hit.start, hit.end] : visibleOffsets(spans, hit.start, hit.end);
+      range = offsets && domIndex.range(...offsets);
+    }
     if (range) {
       if (window.CSS?.highlights && window.Highlight) {
         CSS.highlights.set('markdownre-find', new Highlight(range));
@@ -75,7 +80,7 @@ export function setupFind({getEditor, getLayout, translate}) {
         }
         rect = range.getBoundingClientRect();
       }
-    } else if (scroll && canEdit()) {
+    } else if (scroll && canEdit() && !pages) {
       // Markdown syntax, URLs and other source-only hits belong to their block.
       const line = getEditor().getModel().getPositionAt(hit.start).lineNumber;
       let target;
@@ -120,8 +125,9 @@ export function setupFind({getEditor, getLayout, translate}) {
       let pattern;
       try { pattern = new RegExp(source, pressed(caseButton) ? 'gmu' : 'gimu'); }
       catch { invalid = true; }
-      if (pattern && canEdit()) {
-        hits = matchesIn(getEditor().getModel().getValue(), pattern);
+      if (pattern && (canEdit() || (getPages() && previewCurrent))) {
+        // Searching a long document must include pages not mounted in the DOM.
+        hits = matchesIn(getText(), pattern);
       } else if (pattern && getLayout() === 'preview' && previewCurrent) {
         domIndex ||= indexPreview(preview);
         hits = domIndex.groups.filter(group => group.block !== preview || group.text.trim())
@@ -214,6 +220,15 @@ export function setupFind({getEditor, getLayout, translate}) {
   return {
     open, close, layoutChanged, displayCount,
     contentChanged() { previewCurrent = false; refresh(); },
+    previewHidden() {
+      clearHighlight();
+      previewCurrent = false;
+      domIndex = null;
+      spans = [];
+    },
+    pageRendered(number) {
+      if (!panel.hidden && getPages()?.containsHit(number, active())) previewMatch(true);
+    },
     rendered(newSpans) {
       spans = newSpans;
       domIndex = null;

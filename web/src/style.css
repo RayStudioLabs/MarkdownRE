@@ -239,3 +239,27 @@ button { color: inherit; cursor: pointer; }
 #find-query[aria-invalid=true], #find-count.invalid { color: var(--syntax-red); }
 ::highlight(markdownre-find) { background-color: #ffcd57; color: #201a0c; }
 .monaco-editor .find-current { background: #ffbc4580; outline: 1px solid #b4730d; }
+
+#large-document { align-self: center; flex: none; margin: 0 6px; color: var(--muted); font-size: 11px; }
+#preview.paged { overflow-anchor: none; }
+#preview .preview-page { display: flow-root; min-height: 24px; }
+#preview .preview-literal { white-space: pre-wrap; overflow-wrap: anywhere; }
+#outline-list.paged .outline-entry {
+  height: var(--row-height);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#preview[aria-busy=true]::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: 2px;
+  width: 20%;
+  background: var(--accent);
+  opacity: .6;
+  animation: preview-progress 1s ease-in-out infinite alternate;
+}
+@keyframes preview-progress { to { transform: translateX(-400%); } }
+@media (prefers-reduced-motion: reduce) { #preview[aria-busy=true]::after { animation: none; } }

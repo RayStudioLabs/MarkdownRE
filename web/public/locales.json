@@ -155,7 +155,9 @@
     "closeDocument": "Close Document",
     "noOpenDocuments": "No Open Documents",
     "reloadDocument": "Reload from disk",
-    "confirmReload": "Discard unsaved changes and reload this document from disk?"
+    "confirmReload": "Discard unsaved changes and reload this document from disk?",
+    "largeDocument": "Long document",
+    "largeDocumentHint": "The preview loads as you scroll. Find searches the Markdown source."
   },
   "zh-Hans": {
     "dragTabs": "拖到另一窗口以移动全部标签页",
@@ -313,7 +315,9 @@
     "closeDocument": "关闭文档",
     "noOpenDocuments": "没有打开的文档",
     "reloadDocument": "从磁盘刷新",
-    "confirmReload": "放弃未保存的修改，重新加载磁盘上的文档吗？"
+    "confirmReload": "放弃未保存的修改，重新加载磁盘上的文档吗？",
+    "largeDocument": "长文模式",
+    "largeDocumentHint": "预览随滚动加载，查找范围为整篇 Markdown 源文。"
   },
   "zh-Hant": {
     "dragTabs": "拖到另一個視窗以移動所有分頁",
@@ -471,7 +475,9 @@
     "closeDocument": "關閉文件",
     "noOpenDocuments": "沒有開啟的文件",
     "reloadDocument": "從磁碟重新載入",
-    "confirmReload": "要放棄未儲存的修改，重新載入磁碟上的文件嗎？"
+    "confirmReload": "要放棄未儲存的修改，重新載入磁碟上的文件嗎？",
+    "largeDocument": "長文模式",
+    "largeDocumentHint": "預覽隨捲動載入，搜尋範圍為整篇 Markdown 原文。"
   },
   "de": {
     "dragTabs": "Alle Tabs in ein anderes Fenster ziehen",
@@ -629,7 +635,9 @@
     "closeDocument": "Dokument schließen",
     "noOpenDocuments": "Keine geöffneten Dokumente",
     "reloadDocument": "Datei neu laden",
-    "confirmReload": "Ungespeicherte Änderungen verwerfen und die Datei neu laden?"
+    "confirmReload": "Ungespeicherte Änderungen verwerfen und die Datei neu laden?",
+    "largeDocument": "Langes Dokument",
+    "largeDocumentHint": "Die Vorschau lädt beim Scrollen. Die Suche durchsucht den Markdown-Quelltext."
   },
   "fr": {
     "dragTabs": "Faire glisser tous les onglets vers une autre fenêtre",
@@ -787,7 +795,9 @@
     "closeDocument": "Fermer le document",
     "noOpenDocuments": "Aucun document ouvert",
     "reloadDocument": "Recharger le fichier",
-    "confirmReload": "Abandonner les modifications non enregistrées et recharger le fichier ?"
+    "confirmReload": "Abandonner les modifications non enregistrées et recharger le fichier ?",
+    "largeDocument": "Document long",
+    "largeDocumentHint": "L’aperçu se charge au fil du défilement. La recherche porte sur le texte source Markdown."
   },
   "es": {
     "dragTabs": "Arrastra todas las pestañas a otra ventana",
@@ -945,7 +955,9 @@
     "closeDocument": "Cerrar documento",
     "noOpenDocuments": "No hay documentos abiertos",
     "reloadDocument": "Volver a cargar el archivo",
-    "confirmReload": "¿Descartar los cambios sin guardar y volver a cargar el archivo?"
+    "confirmReload": "¿Descartar los cambios sin guardar y volver a cargar el archivo?",
+    "largeDocument": "Documento largo",
+    "largeDocumentHint": "La vista previa se carga al desplazarse. La búsqueda se realiza en el código fuente Markdown."
   },
   "ja": {
     "dragTabs": "すべてのタブを別のウインドウにドラッグ",
@@ -1103,7 +1115,9 @@
     "closeDocument": "書類を閉じる",
     "noOpenDocuments": "開いている書類はありません",
     "reloadDocument": "ディスクから再読み込み",
-    "confirmReload": "未保存の変更を破棄して、ディスクから書類を再読み込みしますか？"
+    "confirmReload": "未保存の変更を破棄して、ディスクから書類を再読み込みしますか？",
+    "largeDocument": "長文モード",
+    "largeDocumentHint": "スクロールに合わせてプレビューを読み込みます。検索対象は Markdown の全文です。"
   },
   "ko": {
     "dragTabs": "모든 탭을 다른 창으로 드래그",
@@ -1261,7 +1275,9 @@
     "closeDocument": "문서 닫기",
     "noOpenDocuments": "열린 문서 없음",
     "reloadDocument": "디스크에서 다시 불러오기",
-    "confirmReload": "저장하지 않은 변경 사항을 버리고 디스크에서 문서를 다시 불러올까요?"
+    "confirmReload": "저장하지 않은 변경 사항을 버리고 디스크에서 문서를 다시 불러올까요?",
+    "largeDocument": "긴 문서",
+    "largeDocumentHint": "스크롤할 때 미리보기를 불러옵니다. Markdown 원문 전체를 검색합니다."
   },
   "pt-BR": {
     "dragTabs": "Arraste todas as abas para outra janela",
@@ -1419,7 +1435,9 @@
     "closeDocument": "Fechar documento",
     "noOpenDocuments": "Nenhum documento aberto",
     "reloadDocument": "Recarregar do disco",
-    "confirmReload": "Descartar as alterações não salvas e recarregar o documento do disco?"
+    "confirmReload": "Descartar as alterações não salvas e recarregar o documento do disco?",
+    "largeDocument": "Documento longo",
+    "largeDocumentHint": "A prévia é carregada durante a rolagem. A busca é feita no texto-fonte Markdown."
   },
   "it": {
     "dragTabs": "Trascina tutte le schede in un’altra finestra",
@@ -1577,6 +1595,8 @@
     "closeDocument": "Chiudi documento",
     "noOpenDocuments": "Nessun documento aperto",
     "reloadDocument": "Ricarica dal disco",
-    "confirmReload": "Scartare le modifiche non salvate e ricaricare il documento dal disco?"
+    "confirmReload": "Scartare le modifiche non salvate e ricaricare il documento dal disco?",
+    "largeDocument": "Documento lungo",
+    "largeDocumentHint": "L’anteprima si carica durante lo scorrimento. La ricerca viene eseguita nel sorgente Markdown."
   }
 }

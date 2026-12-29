@@ -786,6 +786,9 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
     func dispose() {
         showRequested = false
+        ready = false
+        web.navigationDelegate = nil
+        web.stopLoading()
         server.setFolder(nil,for:id)
         web.configuration.userContentController.removeScriptMessageHandler(forName:"app")
         closed?()

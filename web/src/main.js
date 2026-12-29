@@ -1,8 +1,9 @@
 import {setupTabs} from './tabs.js';
 import {loadTranslations, resolveLanguage, translate} from './i18n.js';
 import {setupFind} from './find.js';
-import {syncPreviewScroll} from './scroll-sync.js';
-import {localImageURL} from './image-path.js';
+import {createPreview, printablePreview} from './preview.js';
+import {isLargeDocument, isLargeText} from './document-size.js';
+import {setupOutline} from './outline.js';
 import {themes, normalizeTheme} from './themes.js';
 import {renderIcons} from './icons.js';
 import './style.css';
@@ -43,11 +44,33 @@ function applyLanguage(value) {
   }
 }
 const initialTheme = normalizeTheme(window.__markdownREInitialTheme);
-const state = {layout:'preview', theme:initialTheme, horizontal:0.5, vertical:0.5, base:'', text:'', outlineOpen:false};
+const state = {layout:'preview', theme:initialTheme, horizontal:0.5, vertical:0.5, base:'', text:'', length:0, large:false, outlineOpen:false};
 let editor = null, editorModule = null, editorPromise = null;
-let rendererPromise = null, changing = false, renderVersion = 0, syncFrame = 0;
+let changing = false, syncFrame = 0;
 
-const find = setupFind({getEditor:() => editor, getLayout:() => state.layout, translate:t});
+// Once Monaco is loaded it owns the live text. Only explicit snapshot
+// requests (save, export, first preview, recovery) need a complete string.
+const getText = () => editor ? editor.getValue() : state.text;
+function getRange(start, end) {
+  if (!editor) return state.text.slice(start, end);
+  const model = editor.getModel();
+  const a = model.getPositionAt(start), b = model.getPositionAt(end);
+  return model.getValueInRange({startLineNumber:a.lineNumber, startColumn:a.column, endLineNumber:b.lineNumber, endColumn:b.column});
+}
+const outline = setupOutline($('#preview'), $('#outline-list'), $('#outline-empty'), t,
+  () => state.outlineOpen && state.layout !== 'editor');
+const preview = createPreview({
+  element:$('#preview'), getText, getRange, getBase:() => state.base,
+  onReady(spans, pages) {
+    outline.rebuild(pages);
+    find.rendered(spans);
+    schedulePreviewSync();
+  },
+  onPage:number => { find.pageRendered(number); outline.schedule(); },
+  onError:error => t('renderFailed') + ': ' + error.message
+});
+const find = setupFind({getEditor:() => editor, getLayout:() => state.layout, translate:t,
+  getPages:() => preview.pages, getText});
 applyLanguage(language);
 
 function updateHistoryButtons() {
@@ -62,7 +85,9 @@ function updateFormatButtons() {
   formatFrame = requestAnimationFrame(() => {
     formatFrame = 0;
     const active = editor && editorModule ? editorModule.getActiveMarkdown(editor) : new Set();
+    const available = !editor || editorModule.canFormatSelection(editor);
     for (const button of document.querySelectorAll('[data-markdown]')) {
+      button.disabled = !available;
       const pressed = active.has(button.dataset.markdown);
       button.classList.toggle('active', pressed);
       button.setAttribute('aria-pressed', String(pressed));
@@ -90,56 +115,8 @@ for (const command of ['undo', 'redo']) {
 }
 updateHistoryButtons();
 
-let outlineEntries = [];
-let outlineFrame = 0;
 function updateOutlineUntitled() {
   for (const entry of document.querySelectorAll('.outline-entry[data-empty]')) entry.textContent = t('outlineUntitled');
-}
-function updateOutlineSelection() {
-  if (!state.outlineOpen || state.layout === 'editor' || !outlineEntries.length) return;
-  const previewTop = $('#preview').getBoundingClientRect().top + 36;
-  let active = 0;
-  const preview = $('#preview');
-  const maxScroll = preview.scrollHeight - preview.clientHeight;
-  if (maxScroll > 0 && preview.scrollTop >= maxScroll - 1) active = outlineEntries.length - 1;
-  else for (let i = 0; i < outlineEntries.length; i++) {
-    if (outlineEntries[i].heading.getBoundingClientRect().top > previewTop) break;
-    active = i;
-  }
-  outlineEntries.forEach((entry, i) => {
-    if (i === active) entry.button.setAttribute('aria-current', 'true');
-    else entry.button.removeAttribute('aria-current');
-  });
-}
-function scheduleOutlineSelection() {
-  if (outlineFrame || !state.outlineOpen || state.layout === 'editor') return;
-  outlineFrame = requestAnimationFrame(() => { outlineFrame = 0; updateOutlineSelection(); });
-}
-function updateOutline() {
-  const list = $('#outline-list');
-  const previousScroll = list.scrollTop;
-  const fragment = document.createDocumentFragment();
-  outlineEntries = Array.from($('#preview').querySelectorAll('h1,h2,h3,h4,h5,h6'), heading => {
-    const button = document.createElement('button');
-    const title = heading.textContent.replace(/\s+/g, ' ').trim();
-    button.type = 'button';
-    button.className = 'outline-entry';
-    button.style.setProperty('--depth', Number(heading.tagName.slice(1)) - 1);
-    button.textContent = title || t('outlineUntitled');
-    if (!title) button.dataset.empty = '';
-    button.title = title;
-    button.addEventListener('click', () => {
-      const preview = $('#preview');
-      preview.scrollTo({top:preview.scrollTop + heading.getBoundingClientRect().top - preview.getBoundingClientRect().top - 12});
-      scheduleOutlineSelection();
-    });
-    fragment.appendChild(button);
-    return {heading, button};
-  });
-  list.replaceChildren(fragment);
-  list.scrollTop = previousScroll;
-  $('#outline-empty').hidden = outlineEntries.length > 0;
-  scheduleOutlineSelection();
 }
 function applyOutline() {
   const open = state.outlineOpen && state.layout !== 'editor';
@@ -149,7 +126,7 @@ function applyOutline() {
   toggle.disabled = state.layout === 'editor';
   toggle.classList.toggle('active', open);
   toggle.setAttribute('aria-expanded', String(open));
-  scheduleOutlineSelection();
+  outline.schedule();
   schedulePreviewSync();
 }
 $('#outline-toggle').onclick = () => { state.outlineOpen = !state.outlineOpen; applyOutline(); };
@@ -196,13 +173,13 @@ outlineSplitter.addEventListener('keydown', event => {
   if (next !== undefined) { event.preventDefault(); resizeOutline(next); }
   else if (event.key === 'Escape') { state.outlineOpen = false; applyOutline(); $('#outline-toggle').focus(); }
 });
-$('#preview').addEventListener('scroll', scheduleOutlineSelection, {passive:true});
+
 
 function schedulePreviewSync() {
   if (!editor || (state.layout !== 'horizontal' && state.layout !== 'vertical') || syncFrame) return;
   syncFrame = requestAnimationFrame(() => {
     syncFrame = 0;
-    if (!find.ownsPreviewScroll() && editor && (state.layout === 'horizontal' || state.layout === 'vertical')) syncPreviewScroll(editor, $('#preview'));
+    if (!find.ownsPreviewScroll() && editor && (state.layout === 'horizontal' || state.layout === 'vertical')) preview.sync(editor);
   });
 }
 $('#preview').addEventListener('load', event => { if (event.target instanceof HTMLImageElement) schedulePreviewSync(); }, true);
@@ -212,13 +189,26 @@ function ensureEditor() {
     editorPromise = import('./editor.js').then(module => {
       editorModule = module;
       editor = module.createEditor($('#editor'), themes[state.theme], state.text);
+      state.text = '';
       editor.onDidScrollChange(event => { if (event.scrollTopChanged) { find.editorScrolled(); schedulePreviewSync(); } });
       editor.onDidLayoutChange(schedulePreviewSync);
       editor.onDidChangeCursorSelection(updateFormatButtons);
-      editor.onDidChangeModelContent(() => {
+      editor.onDidChangeModelContent(event => {
         updateHistoryAfterChange();
         updateFormatButtons();
-        if (!changing) { state.text = editor.getValue(); find.contentChanged(); bridge('changed',{text:state.text}); render(state.text); }
+        if (changing) return;
+        const model = editor.getModel();
+        const beforeLength = state.length;
+        const length = model.getValueLength();
+        setSize(length, isLargeDocument(length, model.getLineCount()));
+        // Monaco supplies non-overlapping edits in descending UTF-16 order.
+        // Very large replace-all operations are cheaper as a single snapshot.
+        const edits = event.isFlush || event.isEolChange || event.changes.length > 512 ? null :
+          event.changes.map(({rangeOffset, rangeLength, text}) => ({rangeOffset, rangeLength, text}));
+        if (edits) bridge('changed', {changes:edits, beforeLength, length:state.length});
+        else bridge('changed', {text:getText()});
+        find.contentChanged();
+        refreshPreview(edits);
       });
       updateHistoryButtons();
       updateFormatButtons();
@@ -234,35 +224,32 @@ function ensureEditor() {
   return editorPromise;
 }
 
-async function render(text) {
-  const version = ++renderVersion;
-  const preview = $('#preview');
-  if (!text) { preview.replaceChildren(); updateOutline(); find.rendered([]); return; }
+function setSize(length, large) {
+  state.length = length;
+  if (state.large === large) return;
+  state.large = large;
+  $('#large-document').hidden = !large;
+  if (editor) editorModule.updateEditorSize(editor, large);
+}
+function setSource(text, preserveSelection = false) {
+  setSize(text.length, isLargeText(text));
+  if (!editor) { state.text = text; return; }
+  const selection = preserveSelection && editor.getSelection(), scrollTop = editor.getScrollTop();
+  changing = true;
   try {
-    rendererPromise ||= import('./render.js');
-    const {renderMarkdown} = await rendererPromise;
-    let spans;
-    const html = await renderMarkdown(text, result => { spans = result; });
-    if (version !== renderVersion) return;
-    preview.innerHTML = html;
-    for (const image of preview.querySelectorAll('img[src]')) {
-      const src = image.getAttribute('src');
-      if (src) image.src = localImageURL(state.base, src);
-      image.referrerPolicy = 'no-referrer';
-    }
-    updateOutline();
-    find.rendered(spans);
-    schedulePreviewSync();
-  } catch (error) {
-    rendererPromise = null;
-    if (version === renderVersion) { preview.textContent = `${t('renderFailed')}: ${error.message}`; updateOutline(); find.rendered([]); }
-  }
+    editorModule.setEditorText(editor, text);
+    if (selection) { editor.setSelection(selection); editor.setScrollTop(scrollTop); }
+  } finally { changing = false; }
+}
+function refreshPreview(edits) {
+  if (state.layout === 'editor') return;
+  preview.update({length:state.length, large:state.large, edits, immediate:edits === undefined});
 }
 
 // Wait for the current unsaved editor contents, images, and math fonts before printing.
 window.preparePDFExport = async (forPrint = false) => {
-  await render(state.text);
-  await Promise.all(Array.from($('#preview').querySelectorAll('img'), image => {
+  const content = await printablePreview(getText(), state.large, state.base);
+  await Promise.all(Array.from(content.querySelectorAll('img'), image => {
     if (image.complete) return Promise.resolve();
     return new Promise(resolve => {
       image.addEventListener('load', resolve, {once:true});
@@ -278,7 +265,7 @@ window.preparePDFExport = async (forPrint = false) => {
     const preview = $('#preview').cloneNode(false);
     root.appendChild(preview);
     const stack = [{level: 0, node: preview}];
-    for (const child of $('#preview').childNodes) {
+    for (const child of content.childNodes) {
       const copy = child.cloneNode(true);
       if (copy.nodeType === Node.ELEMENT_NODE && /^H[1-6]$/.test(copy.tagName)) {
         const level = Number(copy.tagName[1]);
@@ -327,12 +314,18 @@ window.preparePDFExport = async (forPrint = false) => {
     html, body { height:auto; margin:0; background:#fff; color:#222; }
     #preview { display:block; height:auto; overflow:visible; padding:0; }
     #preview pre { white-space:pre-wrap; overflow-wrap:anywhere; }
-  </style></head><body><main id="preview">${$('#preview').innerHTML}</main></body></html>`;
+  </style></head><body><main id="preview">${content.innerHTML}</main></body></html>`;
 };
 window.finishPDFExport = () => document.querySelector('#pdf-export-root')?.remove();
 
 function applyLayout(layout) {
+  const previous = state.layout;
   state.layout=layout;
+  if (layout === 'editor' && previous !== 'editor') {
+    preview.hide();
+    outline.rebuild(null);
+    find.previewHidden();
+  } else if (layout !== 'editor' && previous === 'editor') refreshPreview();
   $('#edit-actions').hidden = layout === 'preview';
   $('#markdown-actions').hidden = layout === 'preview';
   const workspace=$('#workspace'); workspace.dataset.layout=layout;
@@ -385,10 +378,11 @@ window.receiveNative = (message) => {
     reloadButton.disabled = !message.hasFile;
     find.close(false);
     find.contentChanged();
-    state.text = message.text || ''; state.base=message.base || '';
-    if (editor) { changing=true; editor.setValue(state.text); changing=false; }
+    state.base = message.base || '';
+    setSource(message.text || '');
+    const wasHidden = state.layout === 'editor';
     applyLayout('preview');
-    render(state.text);
+    if (!wasHidden) refreshPreview();
     // The lightweight toolbar is now ready; document rendering continues independently.
     bridge('displayReady');
   }
@@ -397,29 +391,24 @@ window.receiveNative = (message) => {
     reloadButton.disabled = !message.hasFile;
     reloadButton.focus({preventScroll:true});
     if (typeof message.text === 'string') {
-      if (state.text !== message.text) {
-        state.text = message.text;
-        if (editor) {
-          const selection = editor.getSelection(), scrollTop = editor.getScrollTop();
-          changing = true;
-          try {
-            editor.setValue(state.text);
-            if (selection) editor.setSelection(selection);
-            editor.setScrollTop(scrollTop);
-          } finally { changing = false; }
-        }
+      if (getText() !== message.text) {
+        setSource(message.text, true);
         find.contentChanged();
       }
-      render(state.text);
+      refreshPreview();
     }
   }
   if(message.type==='edit' && !$('#app').inert && editor && ['undo','redo'].includes(message.command)) {editor.focus();editor.trigger('native-menu',message.command,null);updateHistoryAfterChange();}
-  if(message.type==='documentBase') {reloadButton.disabled = false; state.base=message.base || ''; render(state.text);}
+  if (message.type === 'documentBase') {
+    reloadButton.disabled = false;
+    if (state.base !== message.base) { state.base = message.base || ''; refreshPreview(); }
+  }
   if(message.type==='preferences') {applyLanguage(message.language);state.horizontal=message.horizontal || 0.5;state.vertical=message.vertical || 0.5;applyTheme(message.theme);applyLayout(state.layout);}
   if(message.type==='language') applyLanguage(message.language);
   if(message.type==='theme') applyTheme(message.theme);
   if(message.type==='layout') applyLayout(message.layout);
-  if(message.type==='requestContent') bridge('content',{text:state.text,action:message.action});
+  if (message.type === 'requestContent') bridge('content', {text:getText(), action:message.action});
+  if (message.type === 'requestResync') bridge('changed', {text:getText()});
 };
 window.desktopBridge?.onMessage(message => window.receiveNative(message));
 applyTheme(initialTheme); applyLayout('preview'); bridge('ready');

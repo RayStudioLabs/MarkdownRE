@@ -1,0 +1,131 @@
+const { _electron } = require('playwright');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+
+function fixture() {
+  const text = Array.from({length:100000}, (_, i) => {
+    if (i === 0) return '# First page';
+    if (i === 50000) return '## Middle landmark';
+    if (i === 99999) return '## Last page';
+    if (i % 10 === 0) return '- **记录 ' + i + '** ' + 'long text '.repeat(8);
+    if (i % 2) return '';
+    return '第 ' + i + ' 行，中文、emoji 😀 和 "a_b_c"。This is a paragraph with a [link](https://example.org/).';
+  });
+  return text.join('\n');
+}
+
+(async () => {
+  const root = path.resolve(__dirname, '..');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'markdownre-long-'));
+  const file = path.join(dir, 'long.md');
+  const text = fixture();
+  await fs.writeFile(file, '');
+  const application = await _electron.launch({
+    executablePath:process.env.ELECTRON_TEST_BINARY || require('electron'),
+    args:[...(process.env.ELECTRON_TEST_PACKAGED ? [] : [root]), '--user-data-dir=' + path.join(dir, 'profile'), file,
+      ...(process.env.ELECTRON_TEST_CONTAINER ? ['--no-sandbox', '--disable-gpu'] : [])]
+  });
+  const errors = [];
+  const page = await application.firstWindow();
+  try {
+    page.setDefaultTimeout(15000);
+    page.on('pageerror', e => errors.push(e.message));
+    await application.evaluate(({dialog, ipcMain}) => {
+      dialog.showMessageBox = async () => ({response:2});
+      globalThis.edits = [];
+      ipcMain.on('app-message', (_event, message) => {
+        if (message.type === 'changed') globalThis.edits.push([message.text?.length ?? null, message.changes?.[0]?.text.length ?? null]);
+      });
+    });
+    const layout = name => page.locator('button[data-layout="' + name + '"]').click();
+    const preview = page.locator('#preview');
+    const ready = () => page.waitForFunction(() => {
+      const el = document.querySelector('#preview');
+      return el.classList.contains('paged') && !el.hasAttribute('aria-busy') && el.querySelector('[data-source-line]');
+    });
+    const waitText = value => page.waitForFunction(value => document.querySelector('#preview').textContent.includes(value), value);
+    const scroll = fraction => preview.evaluate((el, n) => { el.scrollTop = (el.scrollHeight - el.clientHeight) * n; }, fraction);
+    const memory = () => application.evaluate(({app}) =>
+      app.getAppMetrics().filter(p => p.type === 'Tab').map(p => Math.round(p.memory.workingSetSize / 1024)));
+    await layout('editor');
+    await page.locator('.monaco-editor .view-lines').click({position:{x:12, y:8}});
+    const before = await memory();
+    const ms = await page.evaluate(async value => {
+      // This uses Monaco's paste listener and never reads/writes the OS clipboard.
+      const data = new DataTransfer();
+      data.setData('text/plain', value);
+      const start = performance.now();
+      const paste = new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true});
+      document.activeElement.dispatchEvent(paste);
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return Math.round(performance.now() - start);
+    }, text);
+    await page.locator('#large-document').waitFor();
+    assert.equal(await preview.locator('*').count(), 0);
+    await page.locator('#undo').click();
+    await page.locator('#large-document').waitFor({state:'hidden'});
+    await page.locator('#redo').click();
+    await page.locator('#large-document').waitFor();
+    await page.keyboard.insertText('!');
+    await page.locator('#save-file').click();
+    const expected = text + '!';
+    const bytes = Buffer.byteLength(expected);
+    for (let i = 0; i < 150 && (await fs.stat(file)).size !== bytes; i++) await page.waitForTimeout(100);
+    assert.equal((await fs.stat(file)).size, bytes, 'immediate save must include the last edit');
+    assert.ok((await fs.readFile(file, 'utf8')) === expected, 'saved contents changed');
+    const edits = await application.evaluate(() => globalThis.edits);
+    assert.deepEqual(edits.at(-1), [null, 1], 'typing should transfer one character, not the whole document');
+    console.log('Paste to two animation frames', {lines:100000, bytes, ms, rendererMiB:await memory(), before});
+
+    await layout('horizontal');
+    await ready();
+    await waitText('Last page!');
+    await layout('preview');
+    await scroll(0);
+    await waitText('First page');
+    await page.locator('#outline-toggle').click();
+    await page.locator('.outline-entry').filter({hasText:'Middle landmark'}).click();
+    await waitText('Middle landmark');
+    await page.locator('#outline-close').click();
+    await page.locator('#open-find').click();
+    await page.locator('#find-query').fill('Last page!');
+    await waitText('Last page!');
+    await page.waitForFunction(() => CSS.highlights.get('markdownre-find')?.values().next().value?.toString() === 'Last page!');
+    await page.locator('#find-close').click();
+    for (const fraction of [0, .3, .7, .4, 1]) await scroll(fraction);
+    await waitText('Last page!');
+    assert.ok(await preview.locator('.preview-page').count() < 10);
+    assert.ok(await preview.locator('*').count() < 3000, 'preview DOM must stay bounded');
+    const stats = await preview.evaluate(el => ({blocks:el.querySelectorAll('[data-source-line]').length,
+      pages:el.querySelectorAll('.preview-page').length, elements:el.querySelectorAll('*').length}));
+    console.log('Paged preview', {...stats, rendererMiB:await memory()});
+    await fs.writeFile(file, '# New title\n\n' + expected);
+    await page.locator('#reload-file').click();
+    await page.waitForFunction(() => !document.getElementById('app').inert);
+    await scroll(0);
+    await waitText('New title');
+    await scroll(1);
+    await waitText('Last page!');
+    await fs.writeFile(file, '# Small again');
+    await page.locator('#reload-file').click();
+    await waitText('Small again');
+    assert.equal(await preview.locator('.preview-page').count(), 0);
+    assert.ok(await page.locator('#large-document').isHidden());
+    assert.deepEqual(errors, []);
+    console.log('PASS long-document paste, undo/redo, deltas, immediate save, preview, navigation, find and reload');
+  } catch (error) {
+    console.error(errors, await page.evaluate(() => {
+      const el = document.getElementById('preview');
+      return {layout:document.getElementById('workspace').dataset.layout, focus:document.activeElement.className,
+        busy:el.getAttribute('aria-busy'), preview:el.textContent.slice(0, 120), tail:el.textContent.slice(-120),
+        position:[el.scrollTop, el.scrollHeight], pages:[...el.querySelectorAll('[data-page]')].map(p => p.dataset.page)};
+    }).catch(() => 'renderer unavailable'));
+    throw error;
+  } finally {
+    await application.evaluate(({dialog}) => {dialog.showMessageBox = async () => ({response:2});}).catch(() => {});
+    await application.close();
+    await fs.rm(dir, {recursive:true, force:true});
+  }
+})().catch(error => {console.error(error); process.exitCode = 1;});

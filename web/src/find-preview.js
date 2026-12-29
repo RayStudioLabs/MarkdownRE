@@ -39,6 +39,10 @@ export function collectSearchSpans(tree, source, originalOffset) {
       // Escapes, entities, indentation and soft breaks can change a text run.
       const runStart = visible;
       let i = 0;
+      // Generated/highlighted text sometimes contains characters absent
+      // from the source. Repeating an unbounded failed indexOf for every
+      // character would scan the same tail quadratically.
+      const absent = new Set();
       for (const char of value) {
         const entity = raw[i] === '&' && /^&(?:#\w+|[a-z]\w*);/i.exec(raw.slice(i));
         if (entity && !value.startsWith(entity[0], visible - runStart)) {
@@ -46,8 +50,8 @@ export function collectSearchSpans(tree, source, originalOffset) {
           visible += char.length;
           continue;
         }
-        const next = raw.indexOf(char, i);
-        if (next < 0) { visible += char.length; continue; }
+        const next = absent.has(char) ? -1 : raw.indexOf(char, i);
+        if (next < 0) { absent.add(char); visible += char.length; continue; }
         record(start + next, char.length);
         i = next + char.length;
       }
