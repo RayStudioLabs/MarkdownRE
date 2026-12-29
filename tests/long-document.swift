@@ -35,7 +35,7 @@ func evaluate(_ doc: DocumentWindow, _ script: String, text: String = "") -> Boo
     return answer == true
 }
 
-func pasteAndSave(_ doc: DocumentWindow, _ addition: String, expected: String) throws {
+func pasteAndSave(_ doc: DocumentWindow, _ addition: String, expected: String, split: Bool = false) throws {
     let start = Date()
     guard evaluate(doc, """
         const input = document.querySelector('.monaco-editor textarea');
@@ -48,14 +48,15 @@ func pasteAndSave(_ doc: DocumentWindow, _ addition: String, expected: String) t
         """, text: addition) else { fail("Paste and save did not run") }
     waitFor("native save") { doc.savedText == expected && !doc.window.isDocumentEdited }
     let milliseconds = Int(-start.timeIntervalSinceNow * 1000)
-    guard try Data(contentsOf:file) == bom + Data(expected.utf8) else { fail("Saved bytes differ") }
+    guard let saved = doc.url, try Data(contentsOf:saved) == bom + Data(expected.utf8) else { fail("Saved bytes differ") }
+    print("WKWebView \(split ? "split" : "editor") paste + immediate save, \(addition.utf16.count) UTF-16 units, \(milliseconds) ms")
+    if split { return }
     guard evaluate(doc, """
         const preview = document.querySelector('#preview');
         return !preview.childElementCount && !preview.hasAttribute('aria-busy');
         """) else {
         fail("Hidden preview rendered in editor-only mode")
     }
-    print("WKWebView paste + immediate save, \(addition.utf16.count) UTF-16 units, \(milliseconds) ms")
 }
 
 func checkHeading(_ doc: DocumentWindow, _ heading: String) {
@@ -135,4 +136,25 @@ waitFor("editing the disk snapshot") {
 guard reopened.text == refreshed else { fail("Incomplete content on reopen") }
 try pasteAndSave(reopened, "📝 ", expected: "📝 " + refreshed)
 reopened.window.performClose(nil)
-print("PASS WKWebView 100,000 lines, undo/redo, byte-exact saves, disk reopen, bounded navigation, find and edit")
+
+// Paste into an empty split view with the preview active. Issue the next
+// change before the first preview has necessarily finished indexing.
+let splitURL = file.deletingLastPathComponent().appendingPathComponent("split.md")
+try bom.write(to: splitURL)
+let split = try DocumentWindow(server: server, url: splitURL)
+waitFor("split startup") { split.ready && split.loadingView.isHidden }
+split.send(["type":"layout", "layout":"horizontal"])
+waitFor("split editor") { evaluate(split, "return !!document.querySelector('.monaco-editor textarea')") }
+try pasteAndSave(split, source, expected: source, split: true)
+try pasteAndSave(split, " ✅", expected: edited, split: true)
+waitFor("live split preview") {
+    evaluate(split, """
+        const pane = document.querySelector('#preview.paged');
+        if (!pane || pane.hasAttribute('aria-busy')) return false;
+        pane.scrollTop = pane.scrollHeight;
+        return pane.textContent.includes('Final ✅');
+        """)
+}
+checkHeading(split, "Last")
+split.window.performClose(nil)
+print("PASS WKWebView 100,000 lines in editor and split view, undo/redo, byte-exact saves, disk reopen, bounded navigation, find and edit")
