@@ -1,3 +1,5 @@
+import {replaceMatches} from './find-replace.js';
+
 // A find operation owns this worker until completion or cancellation. Literal
 // searches carry only the unmatched tail across disk reads. Arbitrary regexes
 // need the complete string (lookbehind, anchors and multiline matches).
@@ -5,7 +7,11 @@ let pairs = new Uint32Array(2048), used = 0, tail = '';
 const parts = [];
 
 self.onmessage = ({data}) => {
-  const {pattern, width, start, last} = data;
+  const {pattern, width, start, last, replacement} = data;
+  if (replacement) {
+    self.postMessage({text:replaceMatches(data.text, pattern, replacement)});
+    return;
+  }
   let text = data.text;
   if (!width) {
     parts.push(text);

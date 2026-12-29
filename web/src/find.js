@@ -1,5 +1,6 @@
 import {indexPreview, visibleOffsets} from './find-preview.js';
-import {searchDocument} from './long-find.js';
+import {runFind} from './long-find.js';
+import {compileReplacement} from './find-replace.js';
 
 const byId = id => document.getElementById(id);
 
@@ -7,18 +8,6 @@ function matchesIn(text, pattern, offset = 0) {
   return Array.from(text.matchAll(pattern), match => ({
     start:offset + match.index, end:offset + match.index + match[0].length, match
   }));
-}
-
-function replacement(template, match) {
-  // Standard replacement tokens for the whole match and numbered/named groups.
-  return template.replace(/\$(\$|&|\d{1,2}|<[^>]+>)/g, (token, group) => {
-    if (group === '$') return '$';
-    if (group === '&') return match[0];
-    if (group[0] === '<') return match.groups ? match.groups[group.slice(1, -1)] ?? '' : token;
-    if (+group > 0 && +group < match.length) return match[+group] ?? '';
-    if (group.length === 2 && +group[0] > 0 && +group[0] < match.length) return (match[+group[0]] ?? '') + group[1];
-    return token;
-  });
 }
 
 export function setupFind({getEditor, getLayout, translate, getPages, getText, getSource, isLarge}) {
@@ -33,7 +22,7 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
   let hits = [], current = 0, invalid = false;
   let spans = [], domIndex, previewCurrent = false;
   let decoration, fallbackRange, pinnedTop;
-  let cancelSearch, positions, longPattern, searchFailed;
+  let cancelSearch, cancelReplace, positions, longPattern, searchFailed;
   const size = () => positions ? positions.length / 2 : hits.length;
   const hitAt = i => positions ? {start:positions[2*i], end:positions[2*i+1]} : hits[i];
   const active = () => current < size() ? hitAt(current) : null;
@@ -48,12 +37,12 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
   }
 
   function displayCount() {
-    count.textContent = invalid ? translate('invalidRegex') : searchFailed ? '!' : cancelSearch ? '…' :
+    count.textContent = invalid ? translate('invalidRegex') : searchFailed ? '!' : cancelSearch || cancelReplace ? '…' :
       query.value ? `${size() ? current + 1 : 0} / ${size()}` : '';
     count.classList.toggle('invalid', invalid);
     query.setAttribute('aria-invalid', String(invalid));
-    prev.disabled = next.disabled = !size();
-    one.disabled = all.disabled = !size() || !canEdit() || row.hidden;
+    prev.disabled = next.disabled = !size() || !!cancelReplace;
+    one.disabled = all.disabled = !size() || !!cancelReplace || !canEdit() || row.hidden;
   }
 
   function previewMatch(scroll) {
@@ -123,6 +112,7 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
 
   function refresh({anchor = active()?.start ?? 0, scroll = false} = {}) {
     if (panel.hidden) return;
+    stopReplacement();
     cancelSearch?.();
     cancelSearch = positions = longPattern = null;
     searchFailed = false;
@@ -135,7 +125,7 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
       catch { invalid = true; }
       if (pattern && isLarge() && (canEdit() || previewCurrent)) {
         longPattern = pattern;
-        cancelSearch = searchDocument({
+        cancelSearch = runFind({
           getText, source:getSource(), pattern, width:pressed(regexButton) ? 0 : query.value.length,
           finish(matches) {
             cancelSearch = null;
@@ -164,12 +154,13 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
   }
 
   function move(direction) {
-    if (!size()) return;
+    if (!size() || cancelReplace) return;
     current = (current + direction + size()) % size();
     show(true);
   }
   function setExpanded(expanded) {
     row.hidden = !expanded || !canEdit();
+    if (row.hidden) stopReplacement();
     toggle.setAttribute('aria-expanded', String(!row.hidden));
     displayCount();
   }
@@ -190,6 +181,7 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
     query.select();
   }
   function close(restoreFocus = true) {
+    stopReplacement();
     cancelSearch?.();
     cancelSearch = positions = longPattern = null;
     panel.hidden = true;
@@ -204,43 +196,61 @@ export function setupFind({getEditor, getLayout, translate, getPages, getText, g
     }
   }
 
-  function replace(replaceAll) {
-    if (!canEdit() || panel.hidden || row.hidden || !active()) return;
-    const editor = getEditor();
-    const source = positions && (pressed(regexButton) || replaceAll) ? getText() : null;
-    function replacementFor(hit) {
-      if (!pressed(regexButton)) return field.value;
-      if (longPattern) {
-        longPattern.lastIndex = hit.start;
-        return replacement(field.value, longPattern.exec(source));
-      }
-      return replacement(field.value, hit.match);
-    }
-    let edits;
-    if (replaceAll && positions) {
-      // A single undoable replacement avoids hundreds of thousands of
-      // concurrent Monaco edit objects and native bridge messages.
-      const parts = [];
-      let from = 0;
-      for (let i = 0; i < size(); i++) {
-        const hit = hitAt(i);
-        parts.push(source.slice(from, hit.start), replacementFor(hit));
-        from = hit.end;
-      }
-      parts.push(source.slice(from));
-      edits = [{range:editor.getModel().getFullModelRange(), text:parts.join(''), forceMoveMarkers:true}];
-    } else {
-      edits = (replaceAll ? hits : [active()]).map(hit => ({
-        range:modelRange(hit), text:replacementFor(hit), forceMoveMarkers:true
-      }));
-    }
-    const anchor = active().start + edits[0].text.length + (active().start === active().end ? 1 : 0);
+  function stopReplacement() {
+    if (!cancelReplace) return;
+    cancelReplace();
+    cancelReplace = null;
+    displayCount();
+  }
+
+  function commit(editor, edits, anchor) {
     editor.pushUndoStop();
     editor.executeEdits('find-replace', edits);
     editor.pushUndoStop();
-    refresh({anchor:replaceAll ? 0 : anchor, scroll:true});
+    refresh({anchor, scroll:true});
   }
 
+  function replace(replaceAll) {
+    if (cancelReplace || !canEdit() || panel.hidden || row.hidden || !active()) return;
+    const editor = getEditor();
+    const regex = pressed(regexButton), template = field.value;
+    if (replaceAll && positions) {
+      const model = editor.getModel(), version = model.getVersionId();
+      const pattern = longPattern;
+      searchFailed = false;
+      cancelReplace = runFind({
+        getText, pattern, replacement:{template, regex},
+        finish(text) {
+          cancelReplace = null;
+          displayCount();
+          // Never apply a stale snapshot, including after an undo, a reload
+          // dialog, a layout switch or a change of the replacement template.
+          if (panel.hidden || row.hidden || byId('app').inert || !canEdit() || getEditor() !== editor ||
+              editor.getModel() !== model || model.getVersionId() !== version ||
+              pattern !== longPattern || template !== field.value) return;
+          commit(editor, [{range:model.getFullModelRange(), text, forceMoveMarkers:true}], 0);
+        },
+        fail() { cancelReplace = null; searchFailed = true; displayCount(); }
+      });
+      displayCount();
+      return;
+    }
+
+    const replacement = compileReplacement(template, regex);
+    const edits = (replaceAll ? hits : [active()]).map(hit => {
+      let match = hit.match;
+      if (longPattern && regex) {
+        longPattern.lastIndex = hit.start;
+        match = longPattern.exec(getText());
+      }
+      return {range:modelRange(hit), text:replacement(match), forceMoveMarkers:true};
+    });
+    const anchor = active().start + edits[0].text.length + (active().start === active().end ? 1 : 0);
+    commit(editor, edits, replaceAll ? 0 : anchor);
+  }
+
+  field.oninput = stopReplacement;
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopReplacement(); });
   openButton.onclick = open;
   byId('find-close').onclick = () => close();
   toggle.onclick = () => { setExpanded(row.hidden); (row.hidden ? query : field).focus(); };
