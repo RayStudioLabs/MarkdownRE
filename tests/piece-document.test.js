@@ -137,3 +137,47 @@ test('short paste text is physically shared even across hundreds of cursors', ()
   verify((paste+'a\n').repeat(512),change);
   verify(text,book.history('undo').change);
 });
+
+test('staging grows the LF index by fixed pages and abort drops all uncommitted pages', () => {
+  const {book, verify} = fixture('before\n');
+  const first = book.breaks.pages[0];
+  const pending = book.stage([edit(book.length,0,'')]);
+  const chunk = '\n'.repeat(65536);
+  for (let i = 0; i < 8; i++) pending.append(chunk);
+  assert.equal(book.breaks.pages[0], first);
+  assert.ok(book.breaks.pages.every(page => page.byteLength <= 65536));
+  assert.equal(book.breaks.pages.length, 33);
+  pending.abort();
+  assert.equal(book.breaks.pages.length, 1);
+  assert.equal(book.breaks.size, 1);
+  verify('before\n');
+  verify('before\na\nb', book.change([edit(book.length,0,'a\nb')]));
+});
+
+test('restoring shuffled and overlapping pieces indexes each physical newline once', () => {
+  const original = ('x\n'.repeat(30000) + 'a'.repeat(2500) + '\n').repeat(2);
+  const pieces = [62000,52000, 0,80000, 1,42, 3000,19000, 60000,65002, 0,80000];
+  let text = '';
+  for (let i = 0; i < pieces.length; i += 2) text += original.slice(pieces[i],pieces[i] + pieces[i+1]);
+  const book = new PieceDocument({length:text.length, tail:original.length, pieces});
+  for (let i = 0; i < text.length; i += 16371) book.scan(text.slice(i,i+16371), i);
+  assert.equal(book.breaks.size, 60002);
+  let line = 0;
+  for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n',i+1)) {
+    assert.equal(book.lineAt(i), line);
+    assert.equal(book.offsetAt(++line), i+1);
+  }
+  assert.equal(book.lines, line + 1);
+});
+
+test('LF offsets above 32 bits promote only their own page', () => {
+  const from = 0xffffffff - 16390;
+  const book = new PieceDocument({length:20000, pieces:[from,20000], tail:from + 20000});
+  book.scan('\n'.repeat(20000), 0);
+  assert.ok(book.breaks.pages[0] instanceof Uint32Array);
+  assert.ok(book.breaks.pages[1] instanceof Float64Array);
+  for (const i of [0,1,16383,16384,16389,16390,16391,19999,20000]) {
+    assert.equal(book.offsetAt(i), i);
+    assert.equal(book.lineAt(i), i);
+  }
+});

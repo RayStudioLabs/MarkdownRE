@@ -22,40 +22,36 @@ function lowerBound(length, predicate) {
   return low;
 }
 
-// Store LF positions once in physical order. Inserting a line at the start
-// must not shift the offsets of all subsequent lines. No source text is kept.
+// Store LF positions once in physical order. Growth adds one 64 KiB
+// page at a time. Cancelling a large transfer drops its extra pages.
+const offsetsPerPage = 16384;
 class Newlines {
-  constructor() {
-    this.values = new Uint32Array(1024);
-    this.size = 0;
-    this.longLines = [];
-  }
+  pages = [];
+  size = 0;
+  longLines = [];
+
+  at(i) { return this.pages[Math.floor(i / offsetsPerPage)][i % offsetsPerPage]; }
   add(position) {
-    if (this.size === this.values.length || (position > 0xffffffff && this.values.BYTES_PER_ELEMENT === 4)) {
-      const Type = position > 0xffffffff ? Float64Array : this.values.constructor;
-      const bigger = new Type(this.values.length * 2);
-      bigger.set(this.values);
-      this.values = bigger;
+    const index = Math.floor(this.size / offsetsPerPage);
+    let page = this.pages[index];
+    if (!page || (position > 0xffffffff && page.BYTES_PER_ELEMENT === 4)) {
+      const Type = position > 0xffffffff ? Float64Array : Uint32Array;
+      const next = new Type(offsetsPerPage);
+      if (page) next.set(page);
+      page = this.pages[index] = next;
     }
-    if (position - (this.size ? this.values[this.size-1] : -1) - 1 > rowWidth) this.longLines.push(this.size);
-    this.values[this.size++] = position;
+    if (position - (this.size ? this.at(this.size - 1) : -1) - 1 > rowWidth) this.longLines.push(this.size);
+    page[this.size++ % offsetsPerPage] = position;
+  }
+  truncate(size, longCount) {
+    this.pages.length = Math.ceil(size / offsetsPerPage);
+    this.size = size;
+    this.longLines.length = longCount;
   }
   scan(text, start) {
     for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) this.add(start + i);
   }
-  sort() {
-    this.values.subarray(0, this.size).sort();
-    this.longLines.length = 0;
-    // Multi-cursor paste may reuse one physical range more than once.
-    const count = this.size;
-    this.size = 0;
-    for (let i = 0; i < count; i++) {
-      if (!this.size || this.values[i] !== this.values[this.size-1]) this.add(this.values[i]);
-    }
-  }
-  before(offset) {
-    return lowerBound(this.size, i => this.values[i] >= offset);
-  }
+  before(offset) { return lowerBound(this.size, i => this.at(i) >= offset); }
 }
 
 // All rows here are zero based. An empty document still has an editable row.
@@ -80,17 +76,41 @@ export class PieceDocument {
     if (start !== this.scanned || start + text.length > this.length) throw new RangeError('Invalid index range');
     if (this.pieces.length === 2) this.breaks.scan(text, this.pieces[0] + start);
     else {
+      // Restoring a previously edited file can visit a physical range more
+      // than once, or in reverse order. Sort only its piece descriptors and
+      // index each physical LF once, even for overlapping multi-cursor data.
+      if (!this.restore) {
+        const order = this.runs.slice().sort((a,b) => a.from - b.from);
+        let through = 0;
+        for (const run of order) {
+          run.uniqueFrom = Math.max(through, run.from);
+          through = Math.max(through, run.from + run.end - run.start);
+        }
+        this.restore = {order, pending:new Newlines()};
+      }
+      const {pending} = this.restore;
       let index = this.runAt(start);
       for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) {
         while (this.runs[index].end <= start + i) index++;
         const run = this.runs[index];
-        this.breaks.add(run.from + start + i - run.start);
+        const position = run.from + start + i - run.start;
+        if (position < run.uniqueFrom) continue;
+        run.firstLF ??= pending.size;
+        pending.add(position);
+        run.endLF = pending.size;
       }
     }
     this.scanned += text.length;
     this.fences.scan(text, this.ready);
     if (this.ready) {
-      if (this.pieces.length > 2) this.breaks.sort();
+      if (this.restore) {
+        const {order, pending} = this.restore;
+        for (const run of order) {
+          if (run.firstLF == null) continue;
+          for (let i = run.firstLF; i < run.endLF; i++) this.breaks.add(pending.at(i));
+        }
+        this.restore = null;
+      }
       this.reindex();
     }
   }
@@ -121,7 +141,7 @@ export class PieceDocument {
     if (line <= 0) return 0;
     if (line >= this.lines) return this.length;
     const run = this.runs[lowerBound(this.runs.length, i => this.runs[i].next >= line)];
-    return this.breaks.values[run.base + line - run.line - 1] - run.from + run.start + 1;
+    return this.breaks.at(run.base + line - run.line - 1) - run.from + run.start + 1;
   }
   lineEnd(line) {
     return line + 1 >= this.lines ? this.length : this.offsetAt(line + 1) - 1;
@@ -181,20 +201,19 @@ export class PieceDocument {
       abort: () => {
         if (finished || version !== this.version) return;
         finished = true;
-        breaks.size = base;
-        breaks.longLines.length = long;
+        breaks.truncate(base, long);
       },
       commit: () => {
         check();
         const count = breaks.size - base;
-        const trailing = count && breaks.values[breaks.size - 1] === tail + length - 1;
+        const trailing = count && breaks.at(breaks.size - 1) === tail + length - 1;
         const spread = changes.length > 1 && count + (trailing ? 0 : 1) === changes.length;
         const pieces = [];
         let from = 0, delta = 0, after;
         for (let i = changes.length - 1; i >= 0; i--) {
           const {rangeOffset:start, rangeLength:size, index = changes.length - 1 - i} = changes[i];
-          const a = spread && index ? breaks.values[base + index - 1] + 1 : tail;
-          const b = spread && index < count ? breaks.values[base + index] : tail + length;
+          const a = spread && index ? breaks.at(base + index - 1) + 1 : tail;
+          const b = spread && index < count ? breaks.at(base + index) : tail + length;
           this.appendRange(pieces, from, start);
           pushPair(pieces, a, b - a);
           from = start + size;
