@@ -38,7 +38,7 @@ for (const dir of [...seen].sort()) {
     output.push(fs.readFileSync('licenses/upstream/context-menu-license.txt', 'utf8').trim());
   } else throw new Error(`No license text found for ${pkg.name} in ${dir}`);
 }
-const result = output.join('\n\n') + '\n';
+const result = output.join('\n\n').replace(/\r\n/g, '\n') + '\n';
 if (process.argv.includes('--check')) {
   if (!fs.existsSync('THIRD_PARTY_LICENSES.txt') || fs.readFileSync('THIRD_PARTY_LICENSES.txt', 'utf8') !== result) {
     throw new Error('THIRD_PARTY_LICENSES.txt is out of date; regenerate with node scripts/generate-third-party-licenses.mjs');
