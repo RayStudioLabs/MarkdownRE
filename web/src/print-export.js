@@ -1,12 +1,12 @@
 import {readSize} from './document-source.js';
 import {createPreviewWorker} from './preview.js';
-import {maxPageChars} from './preview-index.js';
+import {maxPageChars, maxPageMarkup as maxMarkup} from './preview-index.js';
 import {setPreviewHTML} from './preview-pages.js';
 
 // The preview index chooses safe Markdown boundaries. Group several of those
 // fragments per print job so short paragraphs don't each start a new sheet.
 // Also cap expanded markup (notably MathJax SVG), independent of source size.
-const maxUnits = 32 * 1024, maxLines = 432, maxFragments = 12, maxMarkup = 4 * 1024 * 1024;
+const maxUnits = 32 * 1024, maxLines = 432, maxFragments = 12;
 
 async function indexDocument(job, large) {
   const length = job.source ? job.source.length : job.text.length;
@@ -48,12 +48,15 @@ async function nextContent(job) {
   let units = 0, lines = 0, fragments = 0, markup = 0, images = 0;
   while (job.page && fragments < maxFragments) {
     const page = job.page, size = page.to - page.from, count = page.last - page.line + 1;
+    // A fragment that cannot fit an empty batch is an error. An empty pull
+    // after earlier batches signals completion and would truncate the output.
+    if (size > maxUnits || count > maxLines) throw new Error('PDF source fragment too large');
     if (units + size > maxUnits || lines + count > maxLines) break;
     let result = job.pending;
     if (!result) {
       const raw = await job.read(page.from, size);
       if (raw.length !== size) throw new Error('Incomplete PDF source range');
-      result = await job.worker.run({type:'page', id:1, print:true, number:job.number++, page, raw, maxMarkup});
+      result = await job.worker.run({type:'page', id:1, print:true, number:job.number++, page, raw, maxMarkup}, job.read);
       job.check();
     }
     // Avoid loading many illustrated fragments simultaneously. A single

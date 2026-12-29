@@ -26,6 +26,20 @@ function headingText(text) {
 }
 
 const normalizeLabel = label => label.trim().replace(/\s+/g, ' ').toLowerCase();
+const definitionStart = /^ {0,3}\[([^\[\]^]{1,999})\]:[ \t]+/;
+const definition = /^ {0,3}\[([^\[\]^]{1,999})\]:[ \t]+(?:<[^<>\n]*>|[^\s<>]+)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*$/;
+export const maxDefinitionChars = 128 * 1024, maxPageMarkup = 4 * 1024 * 1024;
+export class DefinitionError extends Error {}
+
+// Store short identifiers directly. A long label can occupy almost an entire
+// line, so keep only a lookup key and check the actual label after reading.
+// Colliding keys retain every candidate in source order.
+function labelKey(label) {
+  if (label.length <= 24) return label;
+  let hash = 0;
+  for (let i = 0; i < label.length; i++) hash = (Math.imul(hash, 31) + label.charCodeAt(i)) | 0;
+  return hash;
+}
 
 // Feed complete lines, including the newline where present. Pages describe
 // half-open contiguous source ranges. No text or syntax trees are kept per row.
@@ -33,6 +47,13 @@ export function createPageIndex({skipHeadings = false} = {}) {
   const pages = [], headings = [], definitions = new Map();
   let offset = 0, line = 1, start = 0, first = 1, contextLine = 0;
   let fence, html, table, prefix = '', previous = '', previousStart = 0;
+  function rememberDefinition(label, length) {
+    contextLine = line;
+    const key = labelKey(normalizeLabel(label)), existing = definitions.get(key);
+    const range = {offset, length};
+    if (!existing) definitions.set(typeof key === 'string' ? copyText(key) : key, range);
+    else if (typeof key === 'number') (existing.more ??= []).push(range);
+  }
   function flush(end, last, extra) {
     if (end > start) {
       pages.push({from:start, to:end, line:first, last, ...(prefix ? {prefix} : {}),
@@ -106,13 +127,20 @@ export function createPageIndex({skipHeadings = false} = {}) {
     const closes = marker?.closed;
     if (fence && (tight || continued || more)) splitFence(offset, line - 1);
     if (continued || more || raw.length > maxPageChars) {
+      // A complete definition may itself span several display fragments.
+      // Keep it hidden, or mark an oversized candidate so referring pages
+      // fail explicitly instead of silently dropping a link.
+      const candidate = !continued && !fence && definitionStart.exec(value);
+      const oversized = candidate && (more || value.length > maxDefinitionChars);
+      const hidden = candidate && !oversized && definition.test(value);
+      if (hidden || oversized) rememberDefinition(candidate[1], oversized ? null : value.length);
       // An individual line can be megabytes long. Never send it through a
       // grammar, highlighter or giant DOM text node, even inside a fence.
       flush(offset, line - 1);
       while (start < end) {
         let stop = Math.min(end, start + maxPageChars);
         if (stop < end && /[\uD800-\uDBFF]/.test(raw[stop - offset - 1])) stop--;
-        flush(stop, line, {literal:true});
+        flush(stop, line, hidden ? {hidden:true} : {literal:true});
         if (stop < end) first = line;
       }
       if (!fence && marker && !closes) fence = {marker, start:offset, body:end, line};
@@ -148,14 +176,9 @@ export function createPageIndex({skipHeadings = false} = {}) {
         else if (!skipHeadings && setext && !/^ {0,3}(?:#|>|[-+*] |\d+[.)] )/.test(previous)) {
           headings.push({line:line-1, level:setext[1][0] === '=' ? 1 : 2, title:copyText(headingText(previous))});
         }
-        // Only complete, single-line link definitions can be copied across
-        // pages. Never inject arbitrary trailing Markdown as a definition.
-        const def = /^ {0,3}\[([^\[\]^]{1,999})\]:[ \t]+(?:<[^<>\n]*>|[^\s<>]+)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*$/.exec(value);
-        if (def && value.length <= 4096) {
-          contextLine = line;
-          const key = normalizeLabel(def[1]);
-          if (!definitions.has(key)) definitions.set(copyText(key), {offset, text:copyText(value)});
-        }
+        // Record complete, single-line definitions by UTF-16 range only.
+        const def = definition.exec(value);
+        if (def) rememberDefinition(def[1], value.length);
         if (enough && blank) flush(end, line);
       }
     }
@@ -185,7 +208,8 @@ export function streamIndex(options) {
     while (from < text.length) {
       const lf = text.indexOf('\n', from);
       if (lf < 0 && !final) {
-        if (text.length - from > maxPageChars) {
+        const size = text.length - from;
+        if (size > maxPageChars && (continued || size > maxDefinitionChars || !definitionStart.test(text.slice(from)))) {
           index.push(text.slice(from), continued, true);
           continued = true;
           from = text.length;
@@ -259,7 +283,10 @@ export function applyPagePatch(index, {number, delta, headings}) {
   if (delta) {
     if (index.definitions) {
       index.length += delta;
-      for (const def of index.definitions.values()) if (def.offset >= page.to) def.offset += delta;
+      for (const def of index.definitions.values()) {
+        if (def.offset >= page.to) def.offset += delta;
+        if (def.more) for (const other of def.more) if (other.offset >= page.to) other.offset += delta;
+      }
     }
     page.to += delta;
     for (let i = number + 1; i < index.pages.length; i++) {
@@ -279,26 +306,82 @@ export function applyPagePatch(index, {number, delta, headings}) {
   }
 }
 
-export function pageInput(page, raw, definitions) {
+// Read nearby definitions together, preserving line boundaries and excluding
+// unrelated source from the Markdown passed to the parser. Each group is
+// awaited before the next read, including when a page spans many disk pieces.
+export async function readDefinitions(ranges, read) {
+  const lines = [];
+  for (let i = 0; i < ranges.length;) {
+    const start = ranges[i].offset;
+    let end = start + ranges[i].length, j = i + 1;
+    while (j < ranges.length && ranges[j].offset <= end + 2 &&
+        ranges[j].offset + ranges[j].length - start <= 32 * 1024) {
+      end = ranges[j].offset + ranges[j].length;
+      j++;
+    }
+    const text = await read(start, end - start);
+    if (text.length !== end - start) throw new DefinitionError('Incomplete Markdown reference range');
+    for (; i < j; i++) {
+      const from = ranges[i].offset - start;
+      lines.push(text.slice(from, from + ranges[i].length));
+    }
+  }
+  return lines;
+}
+
+export function pageInput(page, raw, definitions, supplied) {
   if (page.hidden) return {text:'', literal:false, offset:0};
   if (page.literal) {
     const from = (page.bodyFrom ?? page.from) - page.from;
     const to = (page.bodyTo ?? page.to) - page.from;
     return {text:raw.slice(from, to), literal:true, offset:from};
   }
+  const body = (page.prefix || '') + raw;
   let suffix = '';
-  if (definitions.size && raw.includes('[')) {
-    const used = new Set();
-    for (const match of raw.matchAll(/\[([^\[\]\n]{1,999})\]/g)) {
-      const key = normalizeLabel(match[1]);
+  if (definitions.size && body.includes('[')) {
+    const labels = new Set(), keys = new Map(), ranges = [];
+    let size = 0, expansion = 0;
+    function add({offset, length}) {
+      if (offset >= page.from && offset < page.to) return;
+      if (length == null || size + length + 2 > maxDefinitionChars) {
+        throw new DefinitionError('Markdown references exceed the per-page limit');
+      }
+      size += length + 2;
+      ranges.push({offset, length});
+    }
+    for (const match of body.matchAll(/\[([^\[\]\n]{1,999})\]/g)) {
+      const label = normalizeLabel(match[1]), key = labelKey(label);
       const def = definitions.get(key);
-      if (!def || used.has(key) || (def.offset >= page.from && def.offset < page.to)) continue;
-      used.add(key);
-      if (suffix.length + def.text.length > 8192) break;
-      suffix += '\n\n' + def.text;
+      if (!def) continue;
+      labels.add(label);
+      if (!keys.has(key)) {
+        add(def);
+        let longest = def.length;
+        if (def.more) for (const other of def.more) {
+          add(other);
+          longest = Math.max(longest, other.length);
+        }
+        keys.set(key, longest);
+      }
+      // Repeating a short reference to a long URL can expand a single page
+      // into hundreds of megabytes before the HTML serializer returns.
+      expansion += keys.get(key);
+      if (expansion > maxPageMarkup) throw new DefinitionError('Markdown link expansion exceeds the per-page limit');
+    }
+    ranges.sort((a, b) => a.offset - b.offset);
+    // In-memory previews can slice their current source. Disk-backed previews
+    // and printing first return a read plan, then receive only those lines.
+    if (ranges.length && supplied == null) return {ranges};
+    for (const [i, {offset, length}] of ranges.entries()) {
+      const line = typeof supplied === 'string' ? supplied.slice(offset, offset + length) : supplied[i];
+      const match = line?.length === length && !line.includes('\n') && definition.exec(line);
+      if (!match) throw new DefinitionError('Invalid Markdown reference range');
+      const label = normalizeLabel(match[1]);
+      if (!keys.has(labelKey(label))) throw new DefinitionError('Stale Markdown reference range');
+      if (labels.delete(label)) suffix += '\n\n' + line;
     }
   }
-  return {text:(page.prefix || '') + raw + suffix, literal:false, offset:-(page.prefix?.length || 0)};
+  return {text:body + suffix, literal:false, offset:-(page.prefix?.length || 0)};
 }
 
 export function atOrBefore(values, target, read = value => value) {

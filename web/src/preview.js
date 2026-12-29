@@ -1,6 +1,6 @@
 import PreviewWorker from './preview-worker.js?worker';
 import {PreviewPages, setPreviewHTML} from './preview-pages.js';
-import {planPagePatch} from './preview-index.js';
+import {DefinitionError, planPagePatch, readDefinitions} from './preview-index.js';
 import {syncPreviewScroll} from './scroll-sync.js';
 import {readSize} from './document-source.js';
 
@@ -17,18 +17,27 @@ export function createPreviewWorker() {
     if (error) reject(error);
     else resolve(result);
   };
-  worker.onmessage = ({data}) => done(data, data.type === 'error' ? new Error(data.message) : null);
+  worker.onmessage = ({data}) => {
+    const Failure = data.definition ? DefinitionError : Error;
+    done(data, data.type === 'error' ? new Failure(data.message) : null);
+  };
   worker.onerror = error => done(null, new Error(error.message || 'Worker error'));
+  const post = data => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      worker.terminate();
+      done(null, new Error('Preview timeout'));
+    }, data.type === 'page' ? 8000 : 20000);
+    pending = {timer, resolve, reject};
+    worker.postMessage(data);
+  });
   return {
-    run(data) {
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          worker.terminate();
-          done(null, new Error('Preview timeout'));
-        }, data.type === 'page' ? 8000 : 20000);
-        pending = {timer, resolve, reject};
-        worker.postMessage(data);
-      });
+    async run(data, read) {
+      const result = await post(data);
+      if (result.type !== 'definitions') return result;
+      let references;
+      try { references = await readDefinitions(result.ranges, read); }
+      catch (error) { throw new DefinitionError(error.message); }
+      return post({...data, references});
     },
     close() {
       worker.terminate();
@@ -85,6 +94,12 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
       const page = data.page = pages.pages[data.number];
       data.raw = source ? await source.read(page.from, page.to - page.from) : getRange(page.from, page.to);
       if (data.id !== version) return;
+      if (source) return worker.run(data, async (start, size) => {
+        if (data.id !== version) throw new DefinitionError('Obsolete preview');
+        const text = await source.read(start, size);
+        if (data.id !== version) throw new DefinitionError('Obsolete preview');
+        return text;
+      });
     }
     return worker.run(data);
   }
@@ -119,6 +134,12 @@ export function createPreview({element, getText, getRange, getSource, getBase, o
         onReady(result.spans, null);
       }
     } catch (error) {
+      // A bad or oversized reference affects only this fragment. Keep the
+      // worker and its index so other pages can still resolve their links.
+      if (data.type === 'page' && error instanceof DefinitionError) {
+        if (data.id === version) pages.loaded(data.number, {plain:onError(error), spans:[], offset:0}, getBase());
+        return;
+      }
       // A superseded page read may be rejected by the disk source before
       // reaching the worker. Its complete structural index is still valid.
       if (data.id !== version && data.type === 'page' && data.page && data.raw == null) return;
