@@ -208,11 +208,13 @@ function ensureEditor() {
       editor.onDidScrollChange(event => { if (event.scrollTopChanged) { find.editorScrolled(); schedulePreviewSync(); } });
       editor.onDidLayoutChange(schedulePreviewSync);
       editor.onDidChangeCursorSelection(updateFormatButtons);
-      editor.onDidChangeModelContent(event => {
+      // Listen at the model boundary. The editor's view can deliver a burst
+      // of events after the model has already advanced to its final length.
+      const model = editor.getModel();
+      model.onDidChangeContent(event => {
         updateHistoryAfterChange();
         updateFormatButtons();
         if (changing) return;
-        const model = editor.getModel();
         const beforeLength = state.length;
         const length = model.getValueLength();
         setSize(length, isLargeDocument(length, model.getLineCount()));

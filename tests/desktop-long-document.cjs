@@ -68,20 +68,26 @@ function fixture() {
     await page.locator('#large-document').waitFor({state:'hidden'});
     await page.locator('#redo').click();
     await page.locator('#large-document').waitFor();
+    // An IME may emit several edits before the next view update. Test both
+    // combined text input and subsequent line changes before saving.
+    await page.keyboard.insertText('Burst中文😀');
+    await page.keyboard.press('Enter');
+    await page.keyboard.insertText('Line2');
     await page.keyboard.insertText('!');
     await page.locator('#save-file').click();
-    const expected = text + '!';
+    const expected = text + 'Burst中文😀\nLine2!';
     const bytes = Buffer.byteLength(expected);
     for (let i = 0; i < 150 && (await fs.stat(file)).size !== bytes; i++) await page.waitForTimeout(100);
     assert.equal((await fs.stat(file)).size, bytes, 'immediate save must include the last edit');
     assert.ok((await fs.readFile(file, 'utf8')) === expected, 'saved contents changed');
     const edits = await application.evaluate(() => globalThis.edits);
+    assert.ok(edits.every(([full]) => full === null), 'queued changes should not trigger full resynchronization ' + JSON.stringify(edits));
     assert.deepEqual(edits.at(-1), [null, 1], 'typing should transfer one character, not the whole document');
     console.log('Paste to two animation frames', {lines:100000, bytes, ms, rendererMiB:await memory(), before});
 
     await layout('horizontal');
     await ready();
-    await waitText('Last page!');
+    await waitText('Line2!');
     await layout('preview');
     await scroll(0);
     await waitText('First page');
@@ -90,12 +96,12 @@ function fixture() {
     await waitText('Middle landmark');
     await page.locator('#outline-close').click();
     await page.locator('#open-find').click();
-    await page.locator('#find-query').fill('Last page!');
-    await waitText('Last page!');
-    await page.waitForFunction(() => CSS.highlights.get('markdownre-find')?.values().next().value?.toString() === 'Last page!');
+    await page.locator('#find-query').fill('Line2!');
+    await waitText('Line2!');
+    await page.waitForFunction(() => CSS.highlights.get('markdownre-find')?.values().next().value?.toString() === 'Line2!');
     await page.locator('#find-close').click();
     for (const fraction of [0, .3, .7, .4, 1]) await scroll(fraction);
-    await waitText('Last page!');
+    await waitText('Line2!');
     assert.ok(await preview.locator('.preview-page').count() < 10);
     assert.ok(await preview.locator('*').count() < 3000, 'preview DOM must stay bounded');
     const stats = await preview.evaluate(el => ({blocks:el.querySelectorAll('[data-source-line]').length,
@@ -107,7 +113,7 @@ function fixture() {
     await scroll(0);
     await waitText('New title');
     await scroll(1);
-    await waitText('Last page!');
+    await waitText('Line2!');
     // The last pages render much taller than their initial height estimates.
     // Reaching the bottom must reveal the final heading even after measurement.
     const dense = Array.from({length:6400}, (_, i) => '# Heading ' + String(i).padStart(4, '0')).join('\n');
