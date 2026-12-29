@@ -1,10 +1,10 @@
-const {app,BrowserWindow,BaseWindow,WebContentsView,Menu,dialog,ipcMain,protocol,shell} = require('electron');
+const {app,BrowserWindow,BaseWindow,WebContentsView,Menu,dialog,ipcMain,protocol,shell,clipboard} = require('electron');
 const fs=require('node:fs/promises');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {fileURLToPath}=require('node:url');
-const {decodeDocument,encodeDocument,applyDocumentChanges,fileHash,atomicSave,confinedPath}=require('./files.cjs');
-const {openDocumentFile}=require('./document-cache.cjs');
+const {encodeDocument,fileHash,atomicSave,confinedPath}=require('./files.cjs');
+const {openDocumentFile,DocumentSession}=require('./document-cache.cjs');
 const {openDefaultAppSettings}=require('./windows/default-app.cjs');
 const UI='markdownre://ui/index.html';
 const START_PAGE=UI+'?start';
@@ -21,7 +21,7 @@ const tabs=require('./tabs.cjs').createTabManager({
   confirmClose, updateChecks:updateWindowChecks,
   dispose(doc) {
     documents.delete(doc.id);
-    releaseSource(doc);
+    void doc.settled().then(() => closeSource(doc.source));
     if(!doc.view.webContents.isDestroyed())doc.view.webContents.close();
     makeMenu();
   }
@@ -40,69 +40,74 @@ if(!app.requestSingleInstanceLock()) {app.quit();} else {
   });
   app.on('open-file',(event,file)=>{event.preventDefault();if(app.isReady())void startup.then(()=>openDocument(file));else earlyFiles.push(file);});
 }
-app.on('window-all-closed',()=>app.quit());
+// Electron's synchronous quit cannot wait for a renderer barrier or a disk
+// save. Close one document at a time and stop at the first cancellation.
+let quitting = false;
+app.on('before-quit', event => {
+  if (!documents.size) return;
+  event.preventDefault();
+  if (quitting) return;
+  quitting = true;
+  void (async () => {
+    try {
+      for (const doc of [...documents.values()]) {
+        if (!documents.has(doc.id)) continue;
+        await tabs.close(doc);
+        if (documents.has(doc.id)) return;
+      }
+      if (!documents.size) app.quit();
+    } finally { quitting = false; }
+  })();
+});
+app.on('window-all-closed',()=>{if (!quitting) app.quit();});
 function documentArgs(args) {return args.slice(app.isPackaged?1:2).filter(arg=>!arg.startsWith('-')&&/\.(md|markdown|mdown|txt)$/i.test(arg)).map(file=>file.startsWith('file:')?fileURLToPath(file):path.resolve(file));}
 function send(doc,message){if(!doc.win.isDestroyed()&&!doc.view.webContents.isDestroyed())doc.view.webContents.send('native-message',message);}
-function updateTitle(doc){tabs.refresh(doc.win);}
-// A save in progress owns an extra reference until the atomic write finishes.
-function closeSource(source) { void source.close().catch(() => {}); }
-function releaseSource(doc) {
-  const source = doc.source;
-  doc.source = null;
-  if (source && !doc.saving) closeSource(source);
-}
-async function readSource(doc, {sourceId, request, start, length}) {
+function updateTitle(doc){doc.lastDirty = doc.dirty; tabs.refresh(doc.win);}
+function closeSource(source) { if (source) void source.close().catch(() => {}); }
+
+async function readSource(doc, {sourceId, request, start, length, version}) {
   if (typeof sourceId !== 'string' || !Number.isSafeInteger(request)) return;
   const reply = {type:'sourceRange', sourceId, request};
-  const source = doc.source;
   try {
-    if (!source || source.id !== sourceId) throw new Error(t('renderFailed'));
-    const text = await source.read(start, length);
-    if (source !== doc.source) throw new Error(t('renderFailed'));
+    const snapshot = await doc.sourceSnapshot(sourceId, version);
+    const text = await snapshot.read(start, length);
+    if (doc.source?.id !== sourceId || (version !== undefined && version !== doc.source.version))
+      throw new Error(t('renderFailed'));
     reply.text = text;
   } catch (error) { reply.error = localizedError(error); }
   if (documents.has(doc.id)) send(doc, reply);
 }
-async function openSource(doc, {sourceId}) {
-  if (typeof sourceId !== 'string') return;
-  const reply = {type:'sourceText', sourceId};
-  const source = doc.source;
-  if (!source || source.id !== sourceId || doc.closing || doc.reloading) {
-    send(doc, {...reply, error:t('loadEditorFailed')});
-    return;
-  }
-  if (doc.openingSource) return;
-  doc.openingSource = true;
+
+async function copySource(doc, {sourceId, request, start, length, version}) {
+  if (typeof sourceId !== 'string' || !Number.isSafeInteger(request)) return;
+  const reply = {type:'sourceCopied', sourceId, request};
   try {
-    const text = await source.text();
-    if (!documents.has(doc.id)) return;
-    if (source !== doc.source || doc.closing || doc.reloading) throw new Error(t('loadEditorFailed'));
-    // Enqueue the complete text before committing the transition. On failure
-    // the current preview keeps its snapshot and can try again.
-    send(doc, {...reply, text});
-    doc.text = doc.savedText = text;
-    releaseSource(doc);
-  } catch (error) {
-    if (documents.has(doc.id)) send(doc, {...reply, error:localizedError(error)});
-  } finally {
-    doc.openingSource = false;
-  }
+    if (!Number.isSafeInteger(version) || !Number.isSafeInteger(length) || length < 1 ||
+        !Number.isSafeInteger(start) || doc.win.active !== doc) throw new Error(t('renderFailed'));
+    const snapshot = await doc.sourceSnapshot(sourceId, version);
+    const text = await snapshot.text(start, length);
+    if (!documents.has(doc.id) || doc.win.active !== doc || doc.source?.id !== sourceId ||
+        doc.source.version !== version) throw new Error(t('renderFailed'));
+    await clipboard.writeText(text);
+  } catch (error) { reply.error = localizedError(error); }
+  if (documents.has(doc.id)) send(doc, reply);
 }
-function documentChanged(doc, message) {
-  if (doc.source) return;
-  const full = typeof message.text === 'string';
-  if (!full && doc.needsResync) return;
-  const text = full ? message.text : applyDocumentChanges(doc.text, message);
-  if (text === null) {
-    doc.needsResync = true;
-    send(doc, {type:'requestResync'});
-    return;
-  }
-  const dirty = doc.text !== doc.savedText;
-  const edited = text !== doc.savedText;
-  doc.needsResync = false;
-  doc.text = edited ? text : doc.savedText;
-  if (dirty !== edited) updateTitle(doc);
+
+async function editSource(doc, message) {
+  const {sourceId, version} = message;
+  const reply = {type:'sourceEdited', sourceId, version};
+  try { await doc.editSource(message); }
+  catch (error) { reply.error = localizedError(error); }
+  if (!documents.has(doc.id)) return;
+  if (doc.dirty !== doc.lastDirty) updateTitle(doc);
+  send(doc, reply);
+}
+
+async function documentChanged(doc, message) {
+  const accepted = await doc.changed(message);
+  if (!documents.has(doc.id)) return;
+  if (accepted === false) send(doc, {type:'requestResync'});
+  if (doc.lastDirty !== doc.dirty) updateTitle(doc);
 }
 const fileErrors={'无法识别文件编码，文件未打开。支持 UTF-8 和带 BOM 的 UTF-16。':'encodingError','文件包含混合换行符，暂无法安全编辑。':'mixedNewlines','文件在保存前再次发生变化，请重试。':'changedAgain','文件已被其他程序修改，未覆盖外部内容。':'changedBeforeSave','非法资源路径':'invalidResource','资源超出文档目录':'resourceOutside'};
 function localizedError(error){const message=error.message||String(error);return fileErrors[message]?t(fileErrors[message]):message;}
@@ -124,7 +129,24 @@ async function chooseOpen(win) {
     if (win) win.choosingFile = false;
   }
 }
-function snapshot(doc){return new Promise((resolve,reject)=>{const action=randomUUID();const timer=setTimeout(()=>{doc.requests.delete(action);reject(new Error(t('editorUnresponsive')));},10000);doc.requests.set(action,{resolve:text=>{clearTimeout(timer);resolve(text);},reject});send(doc,{type:'requestContent',action});});}
+// Round-trip even for disk documents. This orders native menu actions after
+// all edits already posted by the renderer without transferring its contents.
+function snapshot(doc) {
+  if (!doc.ready) return doc.capture(doc.source ? {sourceId:doc.source.id, version:doc.source.version} : {text:doc.text});
+  return new Promise((resolve, reject) => {
+    const action = randomUUID();
+    const timer = setTimeout(() => {
+      doc.requests.delete(action);
+      reject(new Error(t('editorUnresponsive')));
+    }, 10000);
+    doc.requests.set(action, message => {
+      clearTimeout(timer);
+      doc.requests.delete(action);
+      resolve(doc.capture(message));
+    });
+    send(doc, {type:'requestContent', action});
+  });
+}
 async function exportPDF(doc,file){
   if(doc.exportingPDF)return false;
   doc.exportingPDF=true;
@@ -141,78 +163,86 @@ async function choosePDFExport(doc){
   const result=await dialog.showSaveDialog(doc.win,{defaultPath,filters:[{name:'PDF',extensions:['pdf']}],properties:['showOverwriteConfirmation']});
   if(!result.canceled&&result.filePath)await exportPDF(doc,result.filePath);
 }
-async function save(doc,saveAs=false) {
-  if(doc.saving || doc.reloading)return false;doc.saving=true;
-  const source = doc.source;
+async function save(doc, saveAs = false, closing = false) {
+  while (doc.saving) if (!await doc.saving.done) return false;
+  if (doc.reloading || (doc.closing && !closing) || !documents.has(doc.id)) return false;
+  const task = doc.saving = {};
+  task.done = writeDocument(doc, saveAs, task).finally(() => { doc.saving = null; });
+  return task.done;
+}
+
+async function writeDocument(doc, saveAs, task) {
   try {
-    const text = source ? undefined : await snapshot(doc);
-    if (!source) doc.text = text;
+    const saved = task.snapshot = await snapshot(doc);
     let file=doc.file;
     if(!file||saveAs){const result=await dialog.showSaveDialog(doc.win,{defaultPath:file||`${t('untitled')}.md`,filters:[{name:'Markdown',extensions:['md']},...(saveAs?[{name:'PDF',extensions:['pdf']}]:[]),{name:t('textFiles'),extensions:['txt']}],properties:['showOverwriteConfirmation']});if(result.canceled)return false;file=result.filePath;if(saveAs&&path.extname(file).toLowerCase()==='.pdf'){await exportPDF(doc,file);return false;}}
     const current=await fileHash(file);
     if(file===doc.file&&current!==doc.format.hash){const r=await dialog.showMessageBox(doc.win,{type:'warning',message:t('changedOrDeleted'),buttons:[t('cancel'),t('overwrite')],defaultId:0,cancelId:0});if(r.response!==1)return false;}
-    const data = source ? source.encoded(doc.format) : encodeDocument(text, doc.format);
+    const data = saved.state ? saved.state.encoded(doc.format) : encodeDocument(saved.text, doc.format);
     const hash = await atomicSave(file, data, current);
     const renamed = doc.file !== file;
-    // A concurrent editor transition has already set savedText to the exact
-    // snapshot. Never overwrite it or the user's subsequent edits.
-    if (!source) doc.savedText = text;
+    doc.saved(saved);
     doc.file=file;doc.format.hash=hash;updateTitle(doc);app.addRecentDocument(file);
     if (renamed) makeMenu();
-    send(doc,{type:'documentBase',base:`markdownre://document/${doc.token}/`});return true;
-  } catch(error){await errorBox(doc,error);return false;} finally {
-    doc.saving = false;
-    if (source && source !== doc.source) closeSource(source);
-  }
+    const state = saved.state || saved.original;
+    const identity = state ? {sourceId:saved.id || doc.source.id, version:state.version} : {};
+    send(doc,{type:'documentBase',base:`markdownre://document/${doc.token}/`, ...identity});
+    return true;
+  } catch(error){await errorBox(doc,error);return false;}
 }
-async function reloadDocument(doc, previewOnly) {
+
+async function reloadDocument(doc) {
   if (doc.reloading) return;
   const result = {type:'reloadFinished', hasFile:!!doc.file};
-  if (doc.needsResync) {
-    // Do not discard an unacknowledged edit or race a pending snapshot.
-    send(doc, {type:'requestResync'});
-    send(doc, result);
-    return;
-  }
-  if (!doc.file || doc.saving || doc.closing || doc.openingSource) { send(doc, result); return; }
+  if (!doc.file || doc.saving || doc.closing) { send(doc, result); return; }
   doc.reloading = true;
+  let next;
   try {
-    if (doc.text !== doc.savedText) {
+    const before = await snapshot(doc);
+    if (doc.dirty) {
       const choice = await dialog.showMessageBox(doc.win, {
         type:'warning', message:t('confirmReload'), buttons:[t('cancel'), t('reloadDocument')], defaultId:0, cancelId:0
       });
       if (choice.response !== 1) return;
     }
-    let next;
-    if (previewOnly && doc.text === doc.savedText) next = await openDocumentFile(doc.file);
-    else {
-      const {text, ...format} = decodeDocument(await fs.readFile(doc.file));
-      next = {text, format};
-    }
-    if (!documents.has(doc.id)) {
-      if (next.source) closeSource(next.source);
-      return;
-    }
-    releaseSource(doc);
-    doc.format = next.format;
-    doc.text = doc.savedText = next.text;
-    doc.source = next.source;
-    if (next.source) result.source = {id:next.source.id, length:next.source.length};
-    else result.text = next.text;
+    next = await openDocumentFile(doc.file);
+    if (!documents.has(doc.id)) return;
+    // The toolbar makes the editor inert during reload. Never discard late
+    // input even if an edit command was already in flight from another menu.
+    if (before.revision !== doc.revision) throw new Error(t('changedAgain'));
+    closeSource(doc.source);
+    doc.replace(next);
+    next = null;
+    Object.assign(result, doc.content);
     updateTitle(doc);
   } catch (error) {
     await errorBox(doc, error);
   } finally {
+    closeSource(next?.source);
     doc.reloading = false;
     send(doc, result);
   }
 }
-async function confirmClose(doc){
-  if (doc.source) return true;
-  try {doc.text=await snapshot(doc);updateTitle(doc);}catch(error){await errorBox(doc,error);return false;}
-  if(doc.text===doc.savedText)return true;
-  const r=await dialog.showMessageBox(doc.win,{type:'question',message:t('saveChanges'),detail:doc.file || `${t('untitled')}.md`,buttons:[t('save'),t('cancel'),t('discard')],defaultId:0,cancelId:1});
-  return r.response===2||(r.response===0&&await save(doc)&&doc.text===doc.savedText);
+
+async function confirmClose(doc) {
+  try {
+    while (doc.saving) if (!await doc.saving.done) return false;
+    const before = await snapshot(doc);
+    updateTitle(doc);
+    if (before.revision !== doc.revision) return false;
+    if (!doc.dirty) return true;
+    const choice = await dialog.showMessageBox(doc.win, {
+      type:'question', message:t('saveChanges'), detail:doc.file || `${t('untitled')}.md`,
+      buttons:[t('save'),t('cancel'),t('discard')], defaultId:0, cancelId:1
+    });
+    if (choice.response === 2) return before.revision === doc.revision;
+    if (choice.response !== 0 || !await save(doc, false, true)) return false;
+    const after = await snapshot(doc);
+    return !doc.dirty && after.revision === doc.revision;
+  } catch (error) {
+    await errorBox(doc, error);
+    return false;
+  }
 }
 function createAppView(url) {
   const view = new WebContentsView({webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true}});
@@ -260,7 +290,7 @@ async function openDocument(file, win){
     if (duplicate) { tabs.focus(duplicate); return; }
     const view=createAppView(UI);
     const contents=view.webContents;
-    doc={view,id:contents.id,file,...pending,savedText:pending.text,needsResync:false,token:randomUUID(),requests:new Map(),closing:false,ready:false};
+    doc=Object.assign(new DocumentSession(pending), {view,id:contents.id,file,token:randomUUID(),requests:new Map(),closing:false,ready:false});
     documents.set(doc.id,doc);
     contents.on('render-process-gone',()=>{if(!doc.win.isDestroyed()){tabs.focus(doc);void errorBox(doc,new Error(t('editorStopped')));}});
     tabs.add(doc,win);
@@ -344,10 +374,26 @@ function documentMenuItems() {
   });
   return [...items, {type:'separator'}, {label:t('closeDocument'), submenu:closeItems}];
 }
+const editCommands = new Set(['undo', 'redo', 'cut', 'copy', 'selectAll']);
+function editItem(command, key) {
+  return {id:command, label:t(command), accelerator:'CmdOrCtrl+' + key, click:(_item, win) => {
+    win ||= BaseWindow.getFocusedWindow() || tabs.last();
+    const doc = win?.active;
+    if (doc && (doc.source || doc.promoting || command === 'undo' || command === 'redo')) {
+      send(doc, {type:'edit', command});
+      return;
+    }
+    const contents = doc?.view.webContents || win?.startView?.webContents || win?.webContents;
+    if (contents && !contents.isDestroyed()) contents[command]();
+  }};
+}
+
 function makeMenu(){Menu.setApplicationMenu(Menu.buildFromTemplate([
  ...(process.platform==='darwin'?[{role:'appMenu'}]:[]),
  {id:'file',label:t('file'),submenu:[{id:'newDocument',label:t('new'),accelerator:'CmdOrCtrl+N',click:()=>openDocument()},{id:'openDocument',label:t('open'),accelerator:'CmdOrCtrl+O',click:(_item,win)=>chooseOpen(win?.tabs ? win : tabs.last())},{label:t('recent'),submenu:[{role:'recentDocuments',submenu:[{role:'clearRecentDocuments',label:t('clearRecent')}]}]},{type:'separator'},{label:t('save'),accelerator:'CmdOrCtrl+S',click:()=>{const d=focused();if(d)void save(d);}},{id:'saveAs',label:t('saveAs'),accelerator:'CmdOrCtrl+Shift+S',click:()=>{const d=focused();if(d)void save(d,true);}},{id:'exportPdf',label:t('exportPdf'),click:()=>{const d=focused();if(d)void choosePDFExport(d);}},...(process.platform==='win32'?[{type:'separator'},{id:'defaultApp',label:t('defaultApp'),click:()=>void openDefaultAppSettings({dialog,shell,win:BaseWindow.getFocusedWindow(),t})}]:[]),{type:'separator'},{accelerator:'CmdOrCtrl+W',label:t('close'),click:()=>{const d=focused();if(d)void tabs.close(d);else BaseWindow.getFocusedWindow()?.close();}},{role:'quit',label:t('quit')}]},
- {id:'edit',label:t('edit'),submenu:[{label:t('undo'),accelerator:'CmdOrCtrl+Z',click:()=>{const d=focused();if(d)send(d,{type:'edit',command:'undo'});}},{label:t('redo'),accelerator:'CmdOrCtrl+Shift+Z',click:()=>{const d=focused();if(d)send(d,{type:'edit',command:'redo'});}},{type:'separator'},{role:'cut',label:t('cut')},{role:'copy',label:t('copy')},{role:'paste',label:t('paste')},{role:'selectAll',label:t('selectAll')},{type:'separator'},{label:t('find'),accelerator:'CmdOrCtrl+F',click:()=>{const d=focused();if(d)send(d,{type:'find'});}}]},
+ {id:'edit',label:t('edit'),submenu:[editItem('undo','Z'),editItem('redo','Shift+Z'),{type:'separator'},
+   editItem('cut','X'),editItem('copy','C'),{role:'paste',label:t('paste')},editItem('selectAll','A'),
+   {type:'separator'},{label:t('find'),accelerator:'CmdOrCtrl+F',click:()=>{const d=focused();if(d)send(d,{type:'find'});}}]},
  {id:'view',label:t('view'),submenu:[...['preview','horizontal','vertical','editor'].map(layout=>({label:t(layout),click:()=>{const d=focused();if(d)send(d,{type:'layout',layout});}})),{type:'separator'},{label:t('language'),submenu:[{id:'language-system',type:'radio',label:t('systemLanguage'),checked:preferences.language==='system',click:()=>setLanguage('system')},{type:'separator'},...Object.entries(languageNames).map(([id,name])=>({id:`language-${id}`,type:'radio',label:name,checked:preferences.language===id,click:()=>setLanguage(id)}))]},{type:'separator'},{role:'togglefullscreen',label:t('fullscreen')}]},
  {id:'windowMenu',label:t('windowMenu'),submenu:documentMenuItems()},
  {id:'help',label:t('help'),submenu:[{id:'syntax',label:t('syntax'),click:()=>{const win=new BrowserWindow({title:t('syntax'),width:850,height:700,webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false}});win.__markdownHelp=true;win.webContents.setWindowOpenHandler(()=>({action:'deny'}));win.webContents.on('will-navigate',e=>e.preventDefault());void win.loadURL(`markdownre://ui/help.html?lang=${encodeURIComponent(resolveLanguage(preferences.language))}`);}},{id:'about',label:t('about'),click:showAbout}]},
@@ -368,26 +414,25 @@ async function start(){
     switch(message.type){
       case 'tab':tabs.handle(doc,message);break;
       case 'ready': {
-        doc.ready = true;
-        updateTitle(doc);
-        send(doc, viewPreferences());
-        const content = doc.source ? {source:{id:doc.source.id, length:doc.source.length}} : {text:doc.text};
-        send(doc, {type:'document', ...content, hasFile:!!doc.file, base:`markdownre://document/${doc.token}/`});
+        void doc.settled().then(() => {
+          if (!documents.has(doc.id)) return;
+          doc.ready = true;
+          updateTitle(doc);
+          send(doc, viewPreferences());
+          send(doc, {type:'document', ...doc.content, hasFile:!!doc.file, base:`markdownre://document/${doc.token}/`});
+        });
         break;
       }
       case 'readSource':void readSource(doc, message);break;
-      case 'openSource':void openSource(doc, message);break;
-      case 'changed':documentChanged(doc,message);break;
-      case 'content': {
-        const request = doc.requests.get(message.action);
-        if (!request || typeof message.text !== 'string') break;
-        doc.requests.delete(message.action);
-        if (doc.needsResync) documentChanged(doc, message);
-        request.resolve(message.text);
+      case 'copySource':void copySource(doc, message);break;
+      case 'editSource':void editSource(doc, message);break;
+      case 'nativeEdit':
+        if (doc.win.active === doc && editCommands.has(message.command)) doc.view.webContents[message.command]();
         break;
-      }
+      case 'changed':void documentChanged(doc,message);break;
+      case 'content':doc.requests.get(message.action)?.(message);break;
       case 'openDocument':if(doc.win.active===doc)void chooseOpen(doc.win);break;
-      case 'reloadDocument':void reloadDocument(doc, message.previewOnly === true);break;
+      case 'reloadDocument':void reloadDocument(doc);break;
       case 'saveDocument':void save(doc);break;
       case 'theme':if(themes.has(message.theme)){preferences.theme=message.theme;storePreferences();for(const d of documents.values())send(d,{type:'theme',theme:message.theme});if(aboutWindow&&!aboutWindow.isDestroyed())void aboutWindow.webContents.executeJavaScript(`window.setAboutTheme?.(${JSON.stringify(message.theme)})`);}break;
       case 'ratios':for(const key of ['horizontal','vertical'])if(Number.isFinite(message[key])&&message[key]>=0.15&&message[key]<=0.85)preferences[key]=message[key];storePreferences();break;

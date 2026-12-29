@@ -15,12 +15,12 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
   function refresh(win) {
     const doc = win.active;
     if (!doc || win.isDestroyed()) return;
-    const dirty = doc.text !== doc.savedText;
+    const dirty = doc.dirty;
     win.setTitle(`${dirty ? '● ' : ''}${name(doc)} — MarkdownRE`);
     win.setDocumentEdited(dirty);
     send(doc, {
       type:'tabs', active:String(doc.id),
-      items:win.tabs.map(tab => ({id:String(tab.id), name:name(tab), dirty:tab.text !== tab.savedText}))
+      items:win.tabs.map(tab => ({id:String(tab.id), name:name(tab), dirty:tab.dirty}))
     });
   }
 
@@ -72,7 +72,7 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
   }
 
   async function close(win, tabs) {
-    if (win.closing || tabs.some(tab => tab.saving || tab.reloading || tab.exportingPDF)) return;
+    if (win.closing || tabs.some(tab => tab.reloading || tab.exportingPDF)) return;
     win.closing = true;
     try {
       for (const tab of tabs) {
