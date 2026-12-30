@@ -1,5 +1,13 @@
 {
   "en": {
+    "workspaceSaveFailed": "Could not save this session. Your documents are still open.",
+    "workspaceClearFailed": "Could not update the saved session. Closed tabs might reopen next time.",
+    "workspaceRestoreFailed": "Could not read the previous session. Its files have been kept.",
+    "workspaceSkipped": "Some files could not be reopened.",
+    "workspaceDraftFailed": "Could not restore a draft. Any remaining recovery files have been kept.",
+    "workspaceRecovered": "The original file is unavailable. A recovery copy is open.",
+    "workspaceConflict": "The file changed on disk. Your unsaved version is open.",
+    "dismissNotice": "Dismiss message",
     "dragTabs": "Drag all tabs to another window",
     "language": "Language",
     "systemLanguage": "Follow system language",
@@ -164,6 +172,14 @@
     "sourceLimit": "This command requires a smaller selection. The document is unchanged."
   },
   "zh-Hans": {
+    "workspaceSaveFailed": "无法保存当前会话。文档仍保持打开。",
+    "workspaceClearFailed": "无法更新会话记录。下次启动时，已关闭的标签可能会重新打开。",
+    "workspaceRestoreFailed": "无法读取上次会话，原有的恢复文件已保留。",
+    "workspaceSkipped": "部分文件未能重新打开。",
+    "workspaceDraftFailed": "无法恢复草稿，现有的恢复文件已保留。",
+    "workspaceRecovered": "原文件暂时无法读取，已打开恢复副本。",
+    "workspaceConflict": "磁盘上的文件已有变化，当前显示你未保存的版本。",
+    "dismissNotice": "关闭提示",
     "dragTabs": "拖到另一窗口以移动全部标签页",
     "language": "语言",
     "systemLanguage": "跟随系统语言",
@@ -328,6 +344,14 @@
     "sourceLimit": "此操作需要缩小选区，文档未改动。"
   },
   "zh-Hant": {
+    "workspaceSaveFailed": "無法儲存目前的工作階段。文件仍保持開啟。",
+    "workspaceClearFailed": "無法更新工作階段。下次啟動時，已關閉的標籤頁可能會重新開啟。",
+    "workspaceRestoreFailed": "無法讀取上次的工作階段，已保留原有的復原檔案。",
+    "workspaceSkipped": "部分檔案無法重新開啟。",
+    "workspaceDraftFailed": "無法復原草稿，已保留現有的復原檔案。",
+    "workspaceRecovered": "無法讀取原始檔案，已開啟復原副本。",
+    "workspaceConflict": "磁碟上的檔案已有變更，目前顯示你尚未儲存的版本。",
+    "dismissNotice": "關閉提示",
     "dragTabs": "拖到另一個視窗以移動所有分頁",
     "language": "語言",
     "systemLanguage": "跟隨系統語言",
@@ -492,6 +516,14 @@
     "sourceLimit": "此操作需要縮小選取範圍，文件未變更。"
   },
   "de": {
+    "workspaceSaveFailed": "Diese Sitzung konnte nicht gespeichert werden. Die Dokumente bleiben geöffnet.",
+    "workspaceClearFailed": "Die gespeicherte Sitzung konnte nicht aktualisiert werden. Geschlossene Tabs könnten beim nächsten Start wieder geöffnet werden.",
+    "workspaceRestoreFailed": "Die letzte Sitzung konnte nicht gelesen werden. Ihre Dateien wurden beibehalten.",
+    "workspaceSkipped": "Einige Dateien konnten nicht erneut geöffnet werden.",
+    "workspaceDraftFailed": "Ein Entwurf konnte nicht wiederhergestellt werden. Vorhandene Sicherungskopien wurden beibehalten.",
+    "workspaceRecovered": "Die Originaldatei ist nicht verfügbar. Eine Sicherungskopie ist geöffnet.",
+    "workspaceConflict": "Die Datei wurde auf dem Datenträger geändert. Ihre ungespeicherte Version ist geöffnet.",
+    "dismissNotice": "Hinweis schließen",
     "dragTabs": "Alle Tabs in ein anderes Fenster ziehen",
     "language": "Sprache",
     "systemLanguage": "Systemsprache verwenden",
@@ -656,6 +688,14 @@
     "sourceLimit": "Wählen Sie für diesen Befehl weniger Text aus. Das Dokument ist unverändert."
   },
   "fr": {
+    "workspaceSaveFailed": "Impossible d’enregistrer cette session. Vos documents restent ouverts.",
+    "workspaceClearFailed": "Impossible de mettre à jour la session enregistrée. Les onglets fermés risquent de se rouvrir au prochain démarrage.",
+    "workspaceRestoreFailed": "Impossible de lire la session précédente. Ses fichiers ont été conservés.",
+    "workspaceSkipped": "Certains fichiers n’ont pas pu être rouverts.",
+    "workspaceDraftFailed": "Impossible de restaurer un brouillon. Les fichiers de récupération existants ont été conservés.",
+    "workspaceRecovered": "Le fichier original est indisponible. Une copie de récupération est ouverte.",
+    "workspaceConflict": "Le fichier a changé sur le disque. Votre version non enregistrée est ouverte.",
+    "dismissNotice": "Fermer le message",
     "dragTabs": "Faire glisser tous les onglets vers une autre fenêtre",
     "language": "Langue",
     "systemLanguage": "Suivre la langue du système",
@@ -820,6 +860,14 @@
     "sourceLimit": "Sélectionnez moins de texte pour cette commande. Le document est inchangé."
   },
   "es": {
+    "workspaceSaveFailed": "No se pudo guardar esta sesión. Los documentos siguen abiertos.",
+    "workspaceClearFailed": "No se pudo actualizar la sesión guardada. Las pestañas cerradas podrían volver a abrirse la próxima vez.",
+    "workspaceRestoreFailed": "No se pudo leer la sesión anterior. Se conservaron sus archivos.",
+    "workspaceSkipped": "No se pudieron volver a abrir algunos archivos.",
+    "workspaceDraftFailed": "No se pudo restaurar un borrador. Se conservaron los archivos de recuperación existentes.",
+    "workspaceRecovered": "El archivo original no está disponible. Se abrió una copia de recuperación.",
+    "workspaceConflict": "El archivo cambió en el disco. Se abrió tu versión sin guardar.",
+    "dismissNotice": "Cerrar aviso",
     "dragTabs": "Arrastra todas las pestañas a otra ventana",
     "language": "Idioma",
     "systemLanguage": "Seguir el idioma del sistema",
@@ -984,6 +1032,14 @@
     "sourceLimit": "Selecciona menos texto para este comando. El documento no se ha modificado."
   },
   "ja": {
+    "workspaceSaveFailed": "このセッションを保存できませんでした。書類は開いたままです。",
+    "workspaceClearFailed": "セッションを更新できませんでした。次回の起動時に閉じたタブが再び開く可能性があります。",
+    "workspaceRestoreFailed": "前回のセッションを読み込めませんでした。復元用のファイルは保持されています。",
+    "workspaceSkipped": "一部のファイルを再度開けませんでした。",
+    "workspaceDraftFailed": "下書きを復元できませんでした。残っている復元用のファイルは保持されています。",
+    "workspaceRecovered": "元のファイルを読み込めないため、復元用のコピーを開きました。",
+    "workspaceConflict": "ディスク上のファイルが変更されました。未保存のバージョンを開いています。",
+    "dismissNotice": "通知を閉じる",
     "dragTabs": "すべてのタブを別のウインドウにドラッグ",
     "language": "言語",
     "systemLanguage": "システム言語に従う",
@@ -1148,6 +1204,14 @@
     "sourceLimit": "この操作には選択範囲を小さくしてください。文書は変更されていません。"
   },
   "ko": {
+    "workspaceSaveFailed": "현재 세션을 저장할 수 없습니다. 문서는 열려 있습니다.",
+    "workspaceClearFailed": "저장된 세션을 업데이트하지 못했습니다. 다음에 실행할 때 닫은 탭이 다시 열릴 수 있습니다.",
+    "workspaceRestoreFailed": "이전 세션을 읽을 수 없습니다. 복구 파일은 그대로 두었습니다.",
+    "workspaceSkipped": "일부 파일을 다시 열 수 없습니다.",
+    "workspaceDraftFailed": "초안을 복원할 수 없습니다. 기존 복구 파일은 그대로 두었습니다.",
+    "workspaceRecovered": "원본 파일을 읽을 수 없어 복구 사본을 열었습니다.",
+    "workspaceConflict": "디스크의 파일이 변경되어 저장하지 않은 버전을 열었습니다.",
+    "dismissNotice": "알림 닫기",
     "dragTabs": "모든 탭을 다른 창으로 드래그",
     "language": "언어",
     "systemLanguage": "시스템 언어 따르기",
@@ -1312,6 +1376,14 @@
     "sourceLimit": "이 명령을 사용하려면 선택 영역을 줄이세요. 문서가 변경되지 않았습니다."
   },
   "pt-BR": {
+    "workspaceSaveFailed": "Não foi possível salvar esta sessão. Os documentos continuam abertos.",
+    "workspaceClearFailed": "Não foi possível atualizar a sessão salva. As abas fechadas podem ser reabertas na próxima inicialização.",
+    "workspaceRestoreFailed": "Não foi possível ler a sessão anterior. Os arquivos foram mantidos.",
+    "workspaceSkipped": "Não foi possível reabrir alguns arquivos.",
+    "workspaceDraftFailed": "Não foi possível restaurar um rascunho. Os arquivos de recuperação existentes foram mantidos.",
+    "workspaceRecovered": "O arquivo original está indisponível. Uma cópia de recuperação foi aberta.",
+    "workspaceConflict": "O arquivo foi alterado no disco. A versão com suas alterações não salvas está aberta.",
+    "dismissNotice": "Dispensar aviso",
     "dragTabs": "Arraste todas as abas para outra janela",
     "language": "Idioma",
     "systemLanguage": "Usar idioma do sistema",
@@ -1476,6 +1548,14 @@
     "sourceLimit": "Selecione menos texto para este comando. O documento não foi alterado."
   },
   "it": {
+    "workspaceSaveFailed": "Impossibile salvare la sessione. I documenti restano aperti.",
+    "workspaceClearFailed": "Impossibile aggiornare la sessione salvata. Al prossimo avvio potrebbero riaprirsi le schede chiuse.",
+    "workspaceRestoreFailed": "Impossibile leggere la sessione precedente. I file sono stati conservati.",
+    "workspaceSkipped": "Non è stato possibile riaprire alcuni file.",
+    "workspaceDraftFailed": "Impossibile ripristinare una bozza. I file di recupero esistenti sono stati conservati.",
+    "workspaceRecovered": "Il file originale non è disponibile. È stata aperta una copia di recupero.",
+    "workspaceConflict": "Il file sul disco è cambiato. È aperta la versione con le modifiche non salvate.",
+    "dismissNotice": "Chiudi avviso",
     "dragTabs": "Trascina tutte le schede in un’altra finestra",
     "language": "Lingua",
     "systemLanguage": "Segui la lingua del sistema",

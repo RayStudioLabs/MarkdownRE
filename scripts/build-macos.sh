@@ -25,7 +25,7 @@ cp macos/assets/MarkdownRE.icns "$staged_app/Contents/Resources/MarkdownRE.icns"
 cp macos/assets/MarkdownDocument.icns "$staged_app/Contents/Resources/MarkdownDocument.icns"
 cp THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.txt LICENSE "$staged_app/Contents/Resources/"
 cp -R web-dist/. "$staged_app/Contents/Resources/web/"
-swiftc -swift-version 5 -target "$(uname -m)-apple-macosx13.0" -O macos/main.swift macos/Server.swift macos/DocumentCache.swift -o "$staged_app/Contents/MacOS/MarkdownRE" -framework AppKit -framework WebKit -framework Network -framework UniformTypeIdentifiers
+swiftc -swift-version 5 -target "$(uname -m)-apple-macosx13.0" -O macos/main.swift macos/Server.swift macos/DocumentCache.swift macos/Workspace.swift -o "$staged_app/Contents/MacOS/MarkdownRE" -framework AppKit -framework WebKit -framework Network -framework UniformTypeIdentifiers
 codesign --force --sign - "$staged_app"
 codesign --verify --deep --strict "$staged_app"
 if [[ -e "$app" ]]; then

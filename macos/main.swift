@@ -453,6 +453,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
 
     func select(_ doc: DocumentWindow) {
         guard tabs.contains(doc) else { return }
+        doc.loadIfNeeded()
         if selected !== doc {
             selected?.showRequested = false
             selected = doc
@@ -464,6 +465,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         }
         owner?.lastGroup = self
         owner?.updateEditTargets()
+        owner?.workspaceChanged()
         refresh()
     }
 
@@ -475,7 +477,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
             displayed = doc
             doc.container.isHidden = false
         }
-        window.makeFirstResponder(doc.web)
+        window.makeFirstResponder(doc.pendingRestore == nil ? doc.web : nil)
     }
 
     fileprivate func displayReadyTab() {
@@ -522,13 +524,26 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
 
     func closeTab(_ doc: DocumentWindow) {
         guard tabs.contains(doc) else { return }
-        if tabs.count == 1 { window.performClose(nil); return }
+        // Closing a tab explicitly, including the very last one, removes it
+        // from the session. The native window close button has its own path.
+        if doc.isEdited && doc.pendingRestore != nil {
+            doc.whenLoaded { [weak self, weak doc] in
+                if let doc { self?.closeTab(doc) }
+            }
+            return
+        }
         DocumentWindow.afterEdits([doc], closing:true) {
             guard self.tabs.contains(doc), DocumentWindow.confirmClosing([doc]) else { return false }
             self.remove([doc])
             doc.dispose()
             return true
         }
+    }
+
+    func removeUnavailable(_ doc: DocumentWindow) {
+        guard tabs.contains(doc) else { return }
+        remove([doc])
+        doc.dispose()
     }
 
     func transfer(_ doc: DocumentWindow, all: Bool, to destination: DocumentGroup) {
@@ -603,8 +618,11 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) {
         owner?.lastGroup = self
         owner?.updateEditTargets()
+        owner?.workspaceChanged()
     }
     func windowDidResignKey(_ notification: Notification) { owner?.updateEditTargets(reset: true) }
+    func windowDidResize(_ notification: Notification) { owner?.workspaceChanged() }
+    func windowDidMove(_ notification: Notification) { owner?.workspaceChanged() }
 
     func windowWillMove(_ notification: Notification) {
         guard NSEvent.pressedMouseButtons & 1 != 0, moveTimer == nil else { return }
@@ -624,6 +642,20 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if let owner, owner.preservesLastWindow(self) {
+            owner.closeLastWindow(self)
+            return false
+        }
+        // Saving a still-lazy draft needs its contents and original encoding.
+        // Resolve one at a time, and stop if the user rearranges the group.
+        if let pending = tabs.first(where: { $0.isEdited && $0.pendingRestore != nil }) {
+            let order = tabs.map(\.tabID)
+            pending.whenLoaded { [weak self] in
+                guard let self, self.tabs.map(\.tabID) == order else { return }
+                self.window.performClose(nil)
+            }
+            return false
+        }
         let closing = tabs
         return DocumentWindow.afterEdits(closing, closing:true, deferred: { approved in
             // close() bypasses windowShouldClose, which already ran here.
@@ -737,7 +769,16 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     var window: NSWindow { group.window }
     let container = NSView(frame:.zero)
     var name: String { url?.lastPathComponent ?? (tr("untitled") + ".md") }
-    let web: WKWebView
+    private(set) lazy var web = makeWebView()
+    private(set) var layout = "preview"
+    private(set) var pendingRestore: WorkspaceTab?
+    private var restoring = false
+    private var recovered = false
+    private var contentToken = UUID()
+    private var background = false
+    private var onLoad: [() -> Void] = []
+    private var notice: (String, String)?
+    private var started = false
     let loadingView: NSView
     var url: URL?
     private let buffer = DocumentBuffer()
@@ -761,13 +802,14 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         set {
             if let snapshot = source {
                 guard let original = try? snapshot.savedText() else { return }
-                setDocument(.text(original, snapshot.format, revision))
+                setDocument(.text(original, format, revision))
             }
             buffer.change(["text": newValue])
+            contentChanged()
         }
     }
     var savedText: String { (try? source?.savedText()) ?? buffer.savedText }
-    var isEdited: Bool { rejectedEdit != nil || (source?.isEdited ?? buffer.isEdited) }
+    var isEdited: Bool { pendingRestore?.modified ?? (recovered || rejectedEdit != nil || (source?.isEdited ?? buffer.isEdited)) }
     private var format = DocumentDecoder(header: Data())
     private var revision: DocumentRevision?
     var ready = false
@@ -776,10 +818,32 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     var closed: (() -> Void)?
     private var pdfExporter: PDFExporter?
 
-    init(server: ResourceServer, url: URL?, group: DocumentGroup = DocumentGroup(), prepared: DocumentSource? = nil) throws {
+    init(server: ResourceServer, url: URL?, group: DocumentGroup = DocumentGroup(), prepared: DocumentSource? = nil,
+         restoring tab: WorkspaceTab? = nil) throws {
         self.group = group
         self.server = server
         self.url = url
+        loadingView = NSView(frame:.zero)
+        super.init()
+        if let tab {
+            pendingRestore = tab
+            contentToken = tab.token
+            layout = WorkspaceTab.layouts.contains(tab.layout) ? tab.layout : "preview"
+        } else if let url {
+            setDocument(try prepared ?? DocumentSource.read(url))
+        }
+        container.autoresizingMask = [.width, .height]
+        loadingView.autoresizingMask = [.width, .height]
+        loadingView.wantsLayer = true
+        container.addSubview(loadingView)
+        group.attach(self)
+        if tab == nil {
+            startWeb()
+            group.select(self)
+        }
+    }
+
+    private func makeWebView() -> WKWebView {
         let configuration = WKWebViewConfiguration()
         let controller = WKUserContentController()
         let savedTheme = preferences.string(forKey: "theme") ?? "solarized-light"
@@ -795,22 +859,19 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             """
         controller.addUserScript(WKUserScript(source: initialScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         configuration.userContentController = controller
-        web = WKWebView(frame:.zero, configuration:configuration)
-        loadingView = NSView(frame: .zero)
-        super.init()
-        if let url = url { setDocument(try prepared ?? DocumentSource.read(url)) }
+        let view = WKWebView(frame:.zero, configuration:configuration)
         controller.add(self, name:"app")
+        return view
+    }
+
+    private func startWeb() {
+        started = true
         web.navigationDelegate = self
-        container.autoresizingMask = [.width,.height]
         web.frame = container.bounds
         web.autoresizingMask = [.width, .height]
         loadingView.frame = container.bounds
-        loadingView.autoresizingMask = [.width, .height]
-        loadingView.wantsLayer = true
-        container.addSubview(web)
-        container.addSubview(loadingView)
-        group.attach(self)
-        group.select(self)
+        container.addSubview(web, positioned:.below, relativeTo:loadingView)
+        if group.selected === self && group.displayed === self { window.makeFirstResponder(web) }
         applyTheme(preferences.string(forKey: "theme") ?? "solarized-light")
         server.setFolder(url?.deletingLastPathComponent(), for:id)
         web.load(URLRequest(url:URL(string:server.origin)!))
@@ -820,7 +881,64 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             self.showError(tr("editorFailed"))
         }
     }
+    fileprivate func loadIfNeeded() {
+        guard let tab = pendingRestore, !restoring, let owner = group.owner else { return }
+        restoring = true
+        owner.restoreTab(self, from: tab)
+    }
+
+    fileprivate func whenLoaded(_ action: @escaping () -> Void) {
+        if pendingRestore == nil { action(); return }
+        onLoad.append(action)
+        loadIfNeeded()
+    }
+
+    fileprivate func finishRestore(_ loaded: RestoredDocument, from tab: WorkspaceTab) throws {
+        setDocument(loaded.source)
+        if loaded.recovered {
+            format = try DocumentDecoder(restoring: tab.mark, newline: tab.newline)
+            revision = tab.revision
+            recovered = true
+        } else if revision != tab.revision || loaded.notice != nil {
+            contentToken = UUID()
+        }
+        pendingRestore = nil
+        if let key = loaded.notice { showNotice(key, detail:name) }
+        startWeb()
+        group.refresh()
+        group.owner?.workspaceChanged()
+        let callbacks = onLoad
+        onLoad.removeAll()
+        for callback in callbacks { callback() }
+    }
+
+    fileprivate func showNotice(_ key: String, detail: String = "") {
+        notice = (key, detail)
+        if ready {
+            send(["type":"workspaceNotice", "key":key, "detail":detail])
+            notice = nil
+        }
+    }
+
+    private func contentChanged() {
+        contentToken = UUID()
+        group.owner?.workspaceChanged(editing:true)
+    }
+
+    fileprivate func workspaceTab() throws -> WorkspaceTab {
+        if let tab = pendingRestore { return tab }
+        guard rejectedEdit == nil, !buffer.needsResync else { throw CocoaError(.fileWriteUnknown) }
+        var tab = WorkspaceTab(token:contentToken, path:url?.path, layout:layout, modified:isEdited,
+                               mark:format.byteOrderMark, newline:format.newline, revision:revision)
+        if isEdited || url != nil {
+            if let source { tab.payload = .paged(source.snapshot) }
+            else { tab.payload = .small(buffer.text) }
+        }
+        return tab
+    }
+
     private func setDocument(_ input: DocumentSource) {
+        recovered = false
         rejectedEdit = nil
         copyRequest = nil
         pendingPaste = nil
@@ -883,6 +1001,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         guard rejectedEdit == nil else { send(reply); return }
         do {
             setDocument(try replacement.get())
+            contentChanged()
             updateTitle()
             if let source = source { result["source"] = source.metadata }
             else { result["text"] = buffer.text }
@@ -897,16 +1016,17 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         let rgb = theme.rgb
         let background = NSColor(srgbRed: rgb.0 / 255, green: rgb.1 / 255, blue: rgb.2 / 255, alpha: 1)
         window.backgroundColor = background
-        web.underPageBackgroundColor = background
+        if started { web.underPageBackgroundColor = background }
         loadingView.layer?.backgroundColor = background.cgColor
     }
-    func show() {
+    func show(inBackground: Bool = false) {
+        background = inBackground
         group.select(self)
         showRequested = true
         if window.isMiniaturized { window.deminiaturize(nil) }
         // A New command from Help or About targets the existing document
         // window. Raise it now, while the command still owns the focus.
-        if !window.isKeyWindow && (hasFrame || (window.isVisible && NSApp.keyWindow != nil)) {
+        if !background && !window.isKeyWindow && (hasFrame || (window.isVisible && NSApp.keyWindow != nil)) {
             bringForward()
         }
     }
@@ -918,7 +1038,11 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         guard showRequested, group.selected === self else { return }
         group.displayReadyTab()
         // A late WebKit callback must not raise a window the user has left.
-        if !window.isVisible && !window.isMiniaturized { bringForward() }
+        if !window.isVisible && !window.isMiniaturized {
+            if background || (group.owner?.lastGroup != nil && group.owner?.lastGroup !== group) {
+                window.orderBack(nil)
+            } else { bringForward() }
+        }
     }
     private func reveal() {
         loadingView.isHidden = true
@@ -962,8 +1086,10 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             guard let self = self else { return }
             guard success else { self.reveal(); self.showError(tr("settingsFailed")); return }
             var document: [String: Any] = ["type":"document","hasFile":self.url != nil,"base":self.server.origin + "doc/\(self.id)/"]
+            document["layout"] = self.layout
             if let source = self.source { document["source"] = source.metadata }
             else { document["text"] = self.buffer.text }
+            if let (key, detail) = self.notice { self.showNotice(key, detail:detail) }
             self.send(document) { [weak self] success in
                 guard let self = self else { return }
                 if !success { self.reveal(); self.showError(tr("documentFailed")) }
@@ -1086,6 +1212,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
                 buffer.reset(to: "")
             }
             if let failed = rejectedEdit, let version = requested, version >= failed.through { rejectedEdit = nil }
+            contentChanged()
         } catch {
             let next = (source?.version ?? 0) + 1
             if ownsRequest && (requested ?? next) >= next {
@@ -1126,6 +1253,11 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         case "reloadDocument": reloadDocument()
         case "saveDocument": if !commandPending { _ = save() }
         case "editorActive": editorActive = data["active"] as? Bool == true
+        case "layout":
+            if let value = data["layout"] as? String, WorkspaceTab.layouts.contains(value), value != layout {
+                layout = value
+                group.owner?.workspaceChanged()
+            }
         case "content":
             guard let check = checkpoint, data["action"] as? String == check.token else { return }
             checkpoint = nil
@@ -1157,6 +1289,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             if reloading { changedDuringReload = true }
             let wasEdited = isEdited, syncing = buffer.needsResync
             buffer.change(data)
+            contentChanged()
             if !syncing && buffer.needsResync { send(["type":"requestResync"]) }
             if wasEdited != isEdited { updateTitle() }
         case "ratios":
@@ -1213,18 +1346,36 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     @discardableResult
     fileprivate static func afterEdits(_ documents: [DocumentWindow], closing: Bool = false,
                                        deferred: @escaping (Bool) -> Void = { _ in },
+                                       persist: ((@escaping (Bool) -> Void) -> Void)? = nil,
                                        perform: @escaping () -> Bool) -> Bool? {
         guard !documents.contains(where: { $0.commandPending }) else { return false }
         documents.forEach {
             $0.commandPending = true
             $0.changedAfterCheckpoint = false
         }
-        let editors = documents.filter { $0.ready && $0.editorActive }
-        guard !editors.isEmpty else {
-            defer { documents.forEach { $0.commandPending = false } }
-            return perform()
+        // A visible toolbar can already be entering edit mode while its
+        // first editorActive message is still queued in WebKit.
+        let editors = documents.filter {
+            $0.ready && ($0.editorActive || (persist != nil && $0.group.displayed === $0 && $0.hasFrame))
         }
         let token = UUID().uuidString
+        // Keep the editor frozen through the durable write, including a
+        // streamed draft that outlives the renderer's content reply.
+        func release(_ ok: Bool) {
+            documents.forEach { $0.commandPending = false }
+            deferred(ok)
+            if closing {
+                for doc in editors where doc.ready {
+                    doc.web.evaluateJavaScript("window.__markdownREClosing?.resume('\(token)')")
+                }
+            }
+        }
+        guard !editors.isEmpty else {
+            let approved = perform()
+            if approved, let persist { persist(release); return nil }
+            documents.forEach { $0.commandPending = false }
+            return approved
+        }
         var waiting = Set(editors.map(\.id))
         var timeout: Timer?
         func finish(failed: DocumentWindow?) {
@@ -1237,13 +1388,8 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             RunLoop.main.perform(inModes: [.default, .modalPanel]) {
                 if let failed = failed, failed.ready { failed.showError(tr("editorUnresponsive")) }
                 let approved = failed == nil && editors.allSatisfy(\.ready) && perform()
-                deferred(approved)
-                documents.forEach { $0.commandPending = false }
-                if closing {
-                    for doc in editors where doc.ready {
-                        doc.web.evaluateJavaScript("window.__markdownREClosing?.resume('\(token)')")
-                    }
-                }
+                if approved, let persist { persist(release) }
+                else { release(approved) }
             }
         }
         let timer = Timer(timeInterval: 15, repeats: false) { _ in
@@ -1281,6 +1427,10 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         return nil
     }
 
+    fileprivate var canPersist: Bool {
+        !changedAfterCheckpoint && !reloading && rejectedEdit == nil && !buffer.needsResync
+    }
+
     fileprivate static func confirmClosing(_ documents: [DocumentWindow]) -> Bool {
         guard !documents.contains(where: \.changedAfterCheckpoint) else { return false }
         for doc in documents where doc.isEdited {
@@ -1291,11 +1441,14 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
 
     func requestSave(asNew: Bool = false) {
-        Self.afterEdits([self]) { self.save(asNew:asNew) }
+        whenLoaded { [weak self] in
+            guard let self else { return }
+            Self.afterEdits([self]) { self.save(asNew:asNew) }
+        }
     }
 
     func save(asNew: Bool = false) -> Bool {
-        guard !reloading, checkSync() else { return false }
+        guard pendingRestore == nil, !reloading, checkSync() else { return false }
         var destination = url
         if destination == nil || asNew {
             let panel = NSSavePanel(); panel.nameFieldStringValue = url?.lastPathComponent ?? (tr("untitled") + ".md"); panel.canCreateDirectories = true
@@ -1314,7 +1467,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         guard checkSync() else { return false }
         do {
             if let source = source {
-                try source.save(to: file, replacing: current)
+                try source.save(to: file, replacing: current, using:format)
             } else {
                 let snapshot = buffer.text
                 let output = format.newline == "\n" ? snapshot : snapshot.replacingOccurrences(of:"\n",with:format.newline)
@@ -1326,6 +1479,8 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
             let pathChanged = url != file
             url = file; revision = DocumentRevision(file)
+            recovered = false
+            group.owner?.workspaceChanged()
             server.setFolder(file.deletingLastPathComponent(),for:id); updateTitle()
             if pathChanged { send(["type":"documentBase", "base":server.origin + "doc/\(id)/"]) }
             if let source = source { send(["type":"sourceSaved", "sourceId":source.id, "version":source.version]) }
@@ -1355,10 +1510,13 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         rejectedEdit = nil
         copyRequest = nil
         pendingPaste = nil
-        web.navigationDelegate = nil
-        web.stopLoading()
-        server.setFolder(nil,for:id)
-        web.configuration.userContentController.removeScriptMessageHandler(forName:"app")
+        onLoad.removeAll()
+        if started {
+            web.navigationDelegate = nil
+            web.stopLoading()
+            server.setFolder(nil,for:id)
+            web.configuration.userContentController.removeScriptMessageHandler(forName:"app")
+        }
         closed?()
     }
     func showError(_ message: String) { let alert = NSAlert(); alert.messageText = message; alert.runModal() }
@@ -1487,7 +1645,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var server: ResourceServer!
     var windows: [DocumentWindow] = []
     private let openQueue = DispatchQueue(label: "MarkdownRE.open", qos: .userInitiated)
-    private var pendingFiles = Set<URL>()
+    private var pendingFiles: [URL] = []
+    private var launchFiles: [URL] = []
+    private var afterOpen: (() -> Void)?
+    private var workspace: WorkspaceStore?
+    private let writer = DispatchQueue(label:"MarkdownRE.workspace", qos:.utility)
+    private var workspaceTimer: Timer?
+    private var firstChange = Date()
+    private var restoringWorkspace = false
+    private var savingWorkspace = false
+    private var saveAgain = false
+    private var savingToClose = false
+    private var suspended = false
+    private var reportedSaveError = false
     private var documentMenu = NSMenu()
     private var editItems: [NSMenuItem] = []
 
@@ -1534,46 +1704,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupMenus()
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
+        startWorkspace(in:WorkspaceStore.folder, opening:launchFiles, openBlankIfEmpty:false)
+        launchFiles.removeAll()
         DispatchQueue.main.asyncAfter(deadline:.now()+0.3) {
-            if self.windows.isEmpty && self.pendingFiles.isEmpty { self.newDocument(nil) }
+            if self.windows.isEmpty && self.pendingFiles.isEmpty && !self.suspended { self.newDocument(nil) }
         }
     }
-    func application(_ application: NSApplication, open urls: [URL]) { for url in urls { open(url) } }
-    func application(_ sender: NSApplication, openFile filename: String) -> Bool { open(URL(fileURLWithPath:filename)); return true }
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if workspace == nil { launchFiles.append(contentsOf:urls) }
+        else { for url in urls { open(url) } }
+    }
+    func application(_ sender: NSApplication, openFile filename: String) -> Bool {
+        application(sender, open:[URL(fileURLWithPath:filename)])
+        return true
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if workspace != nil && !hasVisibleWindows && !savingToClose && pendingFiles.isEmpty {
+            if let doc = lastGroup?.selected ?? windows.last { doc.show() }
+            else if let store = workspace, suspended { startWorkspace(in:store.file.deletingLastPathComponent()) }
+            else { open(nil) }
+        }
+        return true
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let closing = windows
-        let decision = DocumentWindow.afterEdits(closing, closing:true, deferred: { approved in
-            sender.reply(toApplicationShouldTerminate:approved)
-        }) {
-            self.windows == closing && DocumentWindow.confirmClosing(closing) && self.windows == closing
+        var result: Bool?
+        var waiting = false
+        prepareToQuit { ok in
+            var approved = ok
+            if ok && self.reportedSaveError && self.windows.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = tr("workspaceClearFailed")
+                alert.addButton(withTitle:tr("cancel"))
+                alert.addButton(withTitle:tr("quit"))
+                approved = alert.runModal() == .alertSecondButtonReturn
+                if !approved { self.suspended = false }
+            }
+            if waiting { sender.reply(toApplicationShouldTerminate:approved) }
+            else { result = approved }
         }
-        guard let approved = decision else { return .terminateLater }
-        return approved ? .terminateNow : .terminateCancel
+        waiting = true
+        guard let result else { return .terminateLater }
+        return result ? .terminateNow : .terminateCancel
     }
     weak var lastGroup: DocumentGroup?
     var active: DocumentWindow? { (NSApp.keyWindow?.delegate as? DocumentGroup)?.selected }
     func open(_ url: URL?) {
-        if let url = url, let existing = windows.first(where: { $0.url?.standardizedFileURL == url.standardizedFileURL }) { existing.show(); return }
-        // Preserve selection order for multi-open while a long file is being prepared.
-        if let url = url, !pendingFiles.isEmpty || DocumentCache.eligible(url) {
-            let key = url.standardizedFileURL
-            guard pendingFiles.insert(key).inserted else { return }
+        if suspended && windows.isEmpty, let store = workspace {
+            startWorkspace(in:store.file.deletingLastPathComponent(), openBlankIfEmpty:false)
+        }
+        // Once a large open is queued, follow it with every later file
+        // request, including requests to focus an existing draft.
+        if let url, !pendingFiles.isEmpty || DocumentCache.eligible(url) {
+            pendingFiles.append(url)
+            if pendingFiles.count == 1 { openNextFile() }
+        } else if let url, let existing = existingDocument(url) {
+            existing.show()
+        } else {
+            finishOpen(url, prepared:nil)
+        }
+    }
+
+    private func openNextFile() {
+        while let url = pendingFiles.first {
+            if let existing = existingDocument(url) {
+                existing.show()
+                pendingFiles.removeFirst()
+                continue
+            }
             openQueue.async { [weak self] in
                 let prepared = Result { try DocumentSource.read(url) }
-                DispatchQueue.main.async { [weak self] in
-                    guard let self = self else { return }
-                    self.pendingFiles.remove(key)
-                    if let existing = self.windows.first(where: { $0.url?.standardizedFileURL == key }) {
+                RunLoop.main.perform(inModes:[.default, .modalPanel]) { [weak self] in
+                    guard let self else { return }
+                    if let existing = self.existingDocument(url) {
                         existing.show()
                     } else {
-                        self.finishOpen(url, prepared: prepared)
+                        self.finishOpen(url, prepared:prepared)
                     }
+                    self.pendingFiles.removeFirst()
+                    self.openNextFile()
                 }
             }
             return
         }
-        finishOpen(url, prepared: nil)
+        let done = afterOpen
+        afterOpen = nil
+        done?()
     }
     private func finishOpen(_ url: URL?, prepared: Result<DocumentSource, Error>?) {
         do {
@@ -1590,9 +1806,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         windows.append(doc)
         doc.group.owner = self
         lastGroup = doc.group
+        workspaceChanged()
         doc.closed = { [weak self, weak doc] in
             guard let doc = doc else { return }
             self?.windows.removeAll { $0 === doc }
+            self?.workspaceChanged()
             // Keep the document and window alive until AppKit finishes its callback.
             DispatchQueue.main.async { withExtendedLifetime(doc) {} }
         }
@@ -1731,6 +1949,201 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(hm,tr("syntax"),#selector(showMarkdownHelp(_:)),"")
     }
 }
+// The controller owns the live windows. Only immutable pieces and value
+// snapshots cross to the workspace queue. A renderer is never required to
+// write back an unopened tab.
+extension AppDelegate {
+    private func existingDocument(_ url: URL) -> DocumentWindow? {
+        let key = url.standardizedFileURL
+        if let doc = windows.first(where: { $0.url?.standardizedFileURL == key }) { return doc }
+        let resolved = key.resolvingSymlinksInPath()
+        return windows.first { $0.url?.standardizedFileURL.resolvingSymlinksInPath() == resolved }
+    }
+
+    private func fit(_ frame: NSRect, to window: NSWindow) {
+        guard frame.width.isFinite, frame.height.isFinite, frame.origin.x.isFinite, frame.origin.y.isFinite,
+              frame.width > 0, frame.height > 0,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x:frame.midX, y:frame.midY)) })
+                ?? NSScreen.main else { return }
+        let area = screen.visibleFrame
+        let width = min(area.width, max(window.minSize.width, frame.width))
+        let height = min(area.height, max(window.minSize.height, frame.height))
+        window.setFrame(NSRect(x:max(area.minX, min(frame.minX, area.maxX-width)),
+                               y:max(area.minY, min(frame.minY, area.maxY-height)),
+                               width:width, height:height), display:false)
+    }
+
+    func startWorkspace(in folder: URL, opening urls: [URL] = [], openBlankIfEmpty: Bool = true) {
+        guard windows.isEmpty else { return }
+        restoringWorkspace = true
+        suspended = false
+        let store = WorkspaceStore(in:folder)
+        workspace = store
+        var unreadable = false
+        var chosen: [DocumentWindow] = []
+        var front: DocumentWindow?
+        do {
+            let state = try store.load()
+            for (index, saved) in state.windows.enumerated() where !saved.tabs.isEmpty {
+                let group = DocumentGroup()
+                fit(saved.frame, to:group.window)
+                for tab in saved.tabs {
+                    let doc = try DocumentWindow(server:server, url:tab.url, group:group, restoring:tab)
+                    track(doc)
+                }
+                let selected = group.tabs.indices.contains(saved.selected) ? group.tabs[saved.selected] : group.tabs[0]
+                chosen.append(selected)
+                if state.active == index { front = selected }
+            }
+        } catch { unreadable = true }
+        // Restore only one real editor per window, with the foreground file
+        // first in the read queue. A late background load cannot steal focus.
+        if let current = front ?? chosen.last {
+            current.show()
+            for doc in chosen where doc !== current { doc.show(inBackground:true) }
+            lastGroup = current.group
+        }
+        for url in urls { open(url) }
+        if windows.isEmpty && pendingFiles.isEmpty && (openBlankIfEmpty || unreadable) { open(nil) }
+        if unreadable { (lastGroup?.selected ?? windows.last)?.showNotice("workspaceRestoreFailed") }
+        restoringWorkspace = false
+        if !windows.isEmpty { workspaceChanged() }
+    }
+
+    fileprivate func restoreTab(_ doc: DocumentWindow, from tab: WorkspaceTab) {
+        guard let store = workspace else { return }
+        openQueue.async { [weak self, weak doc] in
+            let result = Result { try store.restore(tab) }
+            RunLoop.main.perform(inModes:[.default, .modalPanel]) { [weak self, weak doc] in
+                guard let self, let doc, self.windows.contains(doc), doc.pendingRestore?.token == tab.token else { return }
+                do {
+                    let restored = try result.get()
+                    if restored.notice == "workspaceDraftFailed" {
+                        self.writer.async { store.preserve(tab.token) }
+                    }
+                    try doc.finishRestore(restored, from:tab)
+                } catch {
+                    self.writer.async { store.preserve(tab.token) }
+                    let group = doc.group
+                    group.removeUnavailable(doc)
+                    if self.windows.isEmpty && self.pendingFiles.isEmpty { self.open(nil) }
+                    let current = group.selected ?? self.lastGroup?.selected ?? self.windows.last
+                    current?.showNotice(tab.modified ? "workspaceDraftFailed" : "workspaceSkipped", detail:doc.name)
+                }
+            }
+        }
+    }
+
+    private func captureWorkspace() throws -> WorkspaceState {
+        var seen = Set<ObjectIdentifier>()
+        var state = WorkspaceState()
+        for doc in windows {
+            let group = doc.group
+            guard seen.insert(ObjectIdentifier(group)).inserted, let selected = group.selected,
+                  let index = group.tabs.firstIndex(of:selected) else { continue }
+            if group === lastGroup { state.active = state.windows.count }
+            state.windows.append(WorkspaceWindow(frame:group.window.frame, selected:index,
+                                                tabs:try group.tabs.map { try $0.workspaceTab() }))
+        }
+        return state
+    }
+
+    fileprivate func workspaceChanged(editing: Bool = false) {
+        guard workspace != nil, !restoringWorkspace, !suspended, !savingToClose else { return }
+        if savingWorkspace { saveAgain = true; return }
+        if workspaceTimer == nil { firstChange = Date() }
+        // Coalesce keystrokes but keep taking checkpoints during long edits.
+        let interval = min(editing ? 1.0 : 0.35, max(0, 5 + firstChange.timeIntervalSinceNow))
+        workspaceTimer?.invalidate()
+        let timer = Timer(timeInterval:interval, repeats:false) { [weak self] _ in
+            guard let self else { return }
+            self.workspaceTimer = nil
+            self.savingWorkspace = true
+            self.writeWorkspace { ok in
+                self.savingWorkspace = false
+                if self.saveAgain {
+                    self.saveAgain = false
+                    self.workspaceChanged()
+                }
+            }
+        }
+        workspaceTimer = timer
+        RunLoop.main.add(timer, forMode:.common)
+    }
+
+    private func writeWorkspace(_ completion: @escaping (Bool) -> Void) {
+        guard let store = workspace else { completion(false); return }
+        let capture = Result { try captureWorkspace() }
+        writer.async {
+            let result = Result { try store.save(capture.get()) }
+            // AppKit can be running its modal loop while Quit is pending.
+            RunLoop.main.perform(inModes:[.default, .modalPanel]) {
+                switch result {
+                case .success:
+                    self.reportedSaveError = false
+                    completion(true)
+                case .failure(let error):
+                    if !self.reportedSaveError || self.savingToClose {
+                        self.reportedSaveError = true
+                        let selected = self.lastGroup?.selected ?? self.windows.last
+                        selected?.showNotice("workspaceSaveFailed", detail:error.localizedDescription)
+                    }
+                    completion(false)
+                }
+            }
+        }
+    }
+
+    fileprivate func preservesLastWindow(_ group: DocumentGroup) -> Bool {
+        workspace != nil && !windows.isEmpty && windows.allSatisfy { $0.group === group }
+    }
+
+    fileprivate func closeLastWindow(_ group: DocumentGroup) {
+        prepareToQuit { ok in
+            if ok { group.window.close() }
+        }
+    }
+
+    // A last-window close is a suspended session. A later Quit with no
+    // remaining NSWindows must not overwrite it with an empty manifest.
+    func prepareToQuit(_ completion: @escaping (Bool) -> Void) {
+        if suspended && windows.isEmpty { completion(true); return }
+        guard !savingToClose, afterOpen == nil else { completion(false); return }
+        if !pendingFiles.isEmpty {
+            afterOpen = { [weak self] in self?.prepareToQuit(completion) }
+            return
+        }
+        let closing = windows
+        guard workspace != nil else {
+            let answer = DocumentWindow.afterEdits(closing, closing:true, deferred:completion) {
+                self.windows == closing && DocumentWindow.confirmClosing(closing) && self.windows == closing
+            }
+            if let answer { completion(answer) }
+            return
+        }
+        savingToClose = true
+        workspaceTimer?.invalidate()
+        workspaceTimer = nil
+        func finish(_ success: Bool) {
+            // Even a permanently unwritable profile must allow Quit once
+            // the user has explicitly saved or discarded every tab.
+            let approved = (success || closing.isEmpty) && self.windows == closing && self.pendingFiles.isEmpty &&
+                closing.allSatisfy(\.canPersist)
+            self.savingToClose = false
+            self.suspended = approved
+            if !approved {
+                self.workspaceChanged()
+            }
+            completion(approved)
+        }
+        let answer = DocumentWindow.afterEdits(closing, closing:true, deferred:finish, persist:writeWorkspace) {
+            self.windows == closing && self.pendingFiles.isEmpty && closing.allSatisfy(\.canPersist)
+        }
+        if let answer { finish(answer) }
+    }
+}
+
+
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate

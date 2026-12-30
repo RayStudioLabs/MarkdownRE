@@ -14,10 +14,12 @@ async function check(engine) {
     });
     await page.addInitScript(() => {
       window.actions = [];
+      window.layouts = [];
       window.desktopBridge = {
         onMessage() {},
         postMessage(message) {
           if (message.type === 'tab') window.actions.push([message.action,message.id,message.all === true]);
+          if (message.type === 'layout') window.layouts.push(message.layout);
         }
       };
     });
@@ -75,6 +77,34 @@ async function check(engine) {
     await page.keyboard.insertText('after');
     await page.waitForFunction(()=>document.querySelector('.view-lines').innerText.includes('beforeafter'));
     assert.match(await lines.innerText(),/Original/);
+    await page.evaluate(()=>window.receiveNative({type:'layout', layout:'vertical'}));
+    assert.deepEqual(await page.evaluate(()=>window.layouts),['editor','vertical']);
+
+    for (const start of [false,true]) {
+      await page.goto(start ? 'http://localhost/?start' : 'http://localhost/');
+      await page.waitForFunction(() => typeof window.receiveNative === 'function');
+      if (!start) {
+        await page.evaluate(()=>window.receiveNative({type:'document', text:'Recovered', layout:'horizontal', hasFile:true}));
+        assert.equal(await page.locator('#workspace').getAttribute('data-layout'),'horizontal');
+        await lines.waitFor({timeout:15000});
+        await page.waitForFunction(()=>document.querySelector('.view-lines').innerText.includes('Recovered'));
+        assert.deepEqual(await page.evaluate(()=>window.layouts),[]);
+      }
+      const detail = '<img src=x onerror="window.injection=true"> 中文 & русский.md';
+      await page.evaluate(detail=>{
+        window.receiveNative({type:'language', language:'en'});
+        window.receiveNative({type:'workspaceNotice', key:'workspaceDraftFailed', detail});
+      },detail);
+      const notice = page.locator('#workspace-notice');
+      assert.ok(await notice.isVisible());
+      assert.equal(await notice.locator('img').count(),0);
+      assert.equal(await page.locator('#workspace-detail').textContent(),detail);
+      assert.match(await page.locator('#workspace-message').textContent(),/draft/);
+      await page.evaluate(()=>window.receiveNative({type:'language', language:'zh-Hans'}));
+      assert.match(await page.locator('#workspace-message').textContent(),/草稿/);
+      await page.locator('#dismiss-notice').click();
+      assert.ok(await notice.isHidden());
+    }
     console.log('PASS tab strip',engine.name());
   } finally { await browser.close(); }
 }

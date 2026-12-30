@@ -24,6 +24,16 @@ struct DocumentDecoder {
         }
     }
 
+    // Recovery bodies are always UTF-8 with LF. The original file may use a
+    // different encoding or have lost its last newline during an edit.
+    init(restoring mark: Data, newline: String) throws {
+        self.init(header: mark)
+        guard byteOrderMark == mark, ["\n", "\r", "\r\n"].contains(newline) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        ending = newline
+    }
+
     private func completeEnd(_ data: Data) -> Int {
         let first = data.startIndex
         var end = data.endIndex
@@ -120,17 +130,20 @@ struct DocumentRevision: Equatable {
     }
 }
 
+extension DocumentRevision: Codable {}
+
 enum DocumentSource {
     case preview(DocumentCache)
     case text(String, DocumentDecoder, DocumentRevision?)
 
-    static func read(_ file: URL, allowCache: Bool = true) throws -> DocumentSource {
+    static func read(_ file: URL, allowCache: Bool = true, requirePaging: Bool = false) throws -> DocumentSource {
         if allowCache && DocumentCache.eligible(file) {
             do {
                 return .preview(try DocumentCache(file))
             } catch let invalid as DocumentDecoder.Failure {
                 throw invalid
             } catch {
+                if requirePaging { throw error }
                 // Temporary storage may be unavailable. Use the same validated
                 // in-memory path as smaller files and explicit reloads.
             }
@@ -219,7 +232,7 @@ final class DocumentCache {
             return text
         }
 
-        fileprivate func forEachPage(in range: Range<Int>, _ operation: (String) throws -> Void) throws {
+        func forEachPage(in range: Range<Int>, _ operation: (String) throws -> Void) throws {
             var start = range.lowerBound
             while start < range.upperBound {
                 try autoreleasepool {
@@ -447,9 +460,10 @@ final class DocumentCache {
 
     // Stream the logical document to the destination volume, then atomically
     // replace the original. Advance the saved baseline only on success.
-    func save(to destination: URL, replacing original: DocumentRevision?) throws {
+    func save(to destination: URL, replacing original: DocumentRevision?, using outputFormat: DocumentDecoder? = nil) throws {
         let fm = FileManager.default
         let current = snapshot
+        let format = outputFormat ?? self.format
         guard original == DocumentRevision(destination) else { throw CocoaError(.fileWriteFileExists) }
         let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destination, create: true)
         defer { try? fm.removeItem(at: staging) }

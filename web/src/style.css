@@ -266,6 +266,18 @@ button { color: inherit; cursor: pointer; }
 @media (prefers-reduced-motion: reduce) { #preview[aria-busy=true]::after { animation: none; } }
 
 #paste-progress progress { vertical-align: middle; accent-color: var(--accent); }
+#workspace-notice:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  max-width: 100%;
+  background: var(--surface);
+  color: var(--foreground);
+  border-bottom: 1px solid var(--border);
+  padding: 3px 8px 3px 12px;
+}
+#workspace-notice > div { overflow-wrap: anywhere; overflow-y: auto; max-height: 6em; }
+#workspace-detail { white-space: pre-line; color: var(--muted); }
 #paste-error:not([hidden]) { padding: 7px 12px; background: var(--surface); color: var(--syntax-red); }
 #paste-progress:not([hidden]), #source-limit:not([hidden]) { padding: 7px 12px; background: var(--surface); color: var(--foreground); }
 #source-failure:not([hidden]) { display: flex; align-items: center; gap: 12px; padding: 7px 12px; background: var(--surface); color: var(--syntax-red); }

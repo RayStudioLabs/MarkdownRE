@@ -27,8 +27,19 @@ const tabs = setupTabs(bridge, t);
 if (window.desktopBridge && new URLSearchParams(location.search).has('start')) {
   $('#app').hidden = true;
   $('#start-page').hidden = false;
+  $('#start-page').append($('#workspace-notice'));
   $('#start-open').onclick = () => bridge('openDocument');
   $('#start-new').onclick = () => bridge('newDocument');
+}
+$('#dismiss-notice').onclick = () => { $('#workspace-notice').hidden = true; };
+function workspaceNotice({key, detail}) {
+  const notice = $('#workspace-notice');
+  notice.hidden = !key;
+  if (!key) return;
+  const label = $('#workspace-message');
+  label.dataset.i18nText = key;
+  label.textContent = t(key);
+  $('#workspace-detail').textContent = detail || '';
 }
 function applyLanguage(value) {
   language = resolveLanguage(value, navigator.languages);
@@ -456,7 +467,11 @@ function applyTheme(value) {
   if (editorModule) editorModule.setEditorTheme(theme);
   document.querySelectorAll('[data-theme-choice]').forEach(button => button.setAttribute('aria-checked', String(button.dataset.themeChoice === id)));
 }
-for (const button of document.querySelectorAll('[data-layout]')) button.onclick=()=>{applyLayout(button.dataset.layout);bridge('layout',{layout:state.layout});};
+function chooseLayout(layout) {
+  applyLayout(layout);
+  bridge('layout', {layout:state.layout});
+}
+for (const button of document.querySelectorAll('[data-layout]')) button.onclick=()=>chooseLayout(button.dataset.layout);
 for (const button of document.querySelectorAll('[data-markdown]')) button.onclick=()=>{
   if (state.layout === 'preview') return;
   ensureEditor().then(instance => { if (state.layout !== 'preview' && (!paged || paged.canFormat)) editorModule.insertMarkdown(instance, button.dataset.markdown, Object.fromEntries(['tableHeader','tableContent','imageDescription','imageUrl','linkText'].map(key => [key, t(key)])));  }).catch(() => {});
@@ -488,6 +503,7 @@ window.receiveNative = (message) => {
   }
   if(message.type==='tabs') tabs.update(message);
   if(message.type==='tabTarget') tabs.highlight(message.show);
+  if(message.type==='workspaceNotice') workspaceNotice(message);
   if(message.type==='find') find.open();
   if(message.type==='document') {
     reloadButton.disabled = !message.hasFile;
@@ -497,7 +513,7 @@ window.receiveNative = (message) => {
     if (message.source) setDiskSource(message.source);
     else setSource(message.text || '');
     const wasHidden = state.layout === 'editor';
-    applyLayout('preview');
+    applyLayout(['editor','horizontal','vertical'].includes(message.layout) ? message.layout : 'preview');
     if (!wasHidden) refreshPreview();
     // The lightweight toolbar is now ready; document rendering continues independently.
     bridge('displayReady');
@@ -532,7 +548,7 @@ window.receiveNative = (message) => {
   if(message.type==='preferences') {applyLanguage(message.language);state.horizontal=message.horizontal || 0.5;state.vertical=message.vertical || 0.5;applyTheme(message.theme);applyLayout(state.layout);}
   if(message.type==='language') applyLanguage(message.language);
   if(message.type==='theme') applyTheme(message.theme);
-  if(message.type==='layout' && !$('#app').inert) applyLayout(message.layout);
+  if(message.type==='layout' && !$('#app').inert) chooseLayout(message.layout);
   if (message.type === 'requestContent') {
     const {action} = message;
     afterEdits(() => {
