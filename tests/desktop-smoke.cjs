@@ -13,6 +13,16 @@ for(let i=0;i<100;i++){try{if((await fs.stat(pdfAs)).size>100)break;}catch{}awai
 await page.locator('#save-file').click();
 for(let i=0;i<100;i++){if((await fs.readFile(file,'utf8')).includes('Saved from Electron'))break;await new Promise(r=>setTimeout(r,100));}assert.match(await fs.readFile(file,'utf8'),/Saved from Electron/);
 await page.locator('[data-layout="preview"]').click();await page.waitForSelector('#preview h1');assert.equal(await page.locator('#preview h1').textContent(),'Edited');assert.deepEqual(errors,[]);await page.screenshot({path:path.join(os.tmpdir(),'markdownre-electron-preview.png')});
-await application.evaluate(({dialog})=>{dialog.showMessageBox=async()=>({response:1});});await page.locator('[data-layout="editor"]').click();await page.locator('.monaco-editor .view-lines').click({position:{x:40,y:10}});await page.keyboard.type(' dirty');await application.evaluate(({BaseWindow})=>BaseWindow.getAllWindows()[0].close());await new Promise(r=>setTimeout(r,500));assert.equal(application.windows().length,1);
+await page.locator('[data-layout="editor"]').click();
+await page.locator('.monaco-editor .view-lines').click({position:{x:40,y:10}});
+await page.keyboard.type(' dirty');
+await page.waitForSelector('.document-tab.active.dirty');
+// Explicitly close the tab (a native window close would suspend the session).
+await application.evaluate(({BaseWindow, Menu, dialog})=>new Promise(resolve=>{
+  dialog.showMessageBox=async()=>{resolve();return {response:1};};
+  const doc = BaseWindow.getAllWindows().find(win=>win.active).active;
+  Menu.getApplicationMenu().getMenuItemById('close-window-'+doc.id).click();
+}));
+assert.equal(application.windows().length,1);
 await application.evaluate(({dialog})=>{dialog.showMessageBox=async()=>({response:2});});console.log('PASS Electron open/Unicode, space and percent image paths/sandbox/edit/save/preview/close cancellation');
 }finally{await application.evaluate(({dialog})=>{dialog.showMessageBox=async()=>({response:2});}).catch(()=>{});await application.close();await fs.rm(dir,{recursive:true,force:true});}})().catch(e=>{console.error(e);process.exitCode=1;});

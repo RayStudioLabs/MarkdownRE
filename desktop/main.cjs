@@ -5,6 +5,7 @@ const {randomUUID}=require('node:crypto');
 const {fileURLToPath}=require('node:url');
 const {encodeDocument,fileHash,atomicSave,confinedPath}=require('./files.cjs');
 const {openDocumentFile,DocumentSession}=require('./document-cache.cjs');
+const {WorkspaceStore, layouts} = require('./workspace.cjs');
 const {openDefaultAppSettings}=require('./windows/default-app.cjs');
 const UI='markdownre://ui/index.html';
 const START_PAGE=UI+'?start';
@@ -15,23 +16,30 @@ function t(key){return dictionaries[resolveLanguage(preferences.language)]?.[key
 
 const webRoot=path.join(__dirname,'../web-dist');
 const documents=new Map();
+const renderers = new WeakMap();
+let nextDocument = 0;
 let startPage;
 const tabs=require('./tabs.cjs').createTabManager({
   send, name:doc=>doc.file?path.basename(doc.file):`${t('untitled')}.md`,
-  confirmClose, updateChecks:updateWindowChecks,
+  confirmClose, updateChecks:updateWindowChecks, mount, changed:workspaceChanged, quit:()=>app.quit(),
   dispose(doc) {
     documents.delete(doc.id);
     void doc.settled().then(() => closeSource(doc.source));
-    if(!doc.view.webContents.isDestroyed())doc.view.webContents.close();
-    makeMenu();
+    if(doc.view && !doc.view.webContents.isDestroyed())doc.view.webContents.close();
+    if (!leaving) makeMenu();
   }
 });
 const themes=new Set(['dark-background','light-background','smoooooth','solarized-dark','solarized-light','tango-dark','tango-light']);
 let preferences={theme:'solarized-light',horizontal:0.5,vertical:0.5,language:'system'},preferencesQueue=Promise.resolve();
 const earlyFiles=[];
+let startup, workspace, initialized = false, quitting = false, leaving = false;
+let generation = 0, timer, saveDue, writing, saveFailed = false;
 protocol.registerSchemesAsPrivileged([{scheme:'markdownre',privileges:{standard:true,secure:true,supportFetchAPI:true,allowServiceWorkers:false}}]);
 if(!app.requestSingleInstanceLock()) {app.quit();} else {
-  const startup=app.whenReady().then(start).catch(error=>{dialog.showErrorBox(t('startupFailed'),localizedError(error));app.quit();});
+  startup=app.whenReady().then(start).catch(error=>{
+    dialog.showErrorBox(t('startupFailed'),localizedError(error));
+    finishQuit();
+  });
   app.on('second-instance',async (_event,args)=>{
     await startup;
     const files=documentArgs(args);
@@ -40,30 +48,114 @@ if(!app.requestSingleInstanceLock()) {app.quit();} else {
   });
   app.on('open-file',(event,file)=>{event.preventDefault();if(app.isReady())void startup.then(()=>openDocument(file));else earlyFiles.push(file);});
 }
-// Electron's synchronous quit cannot wait for a renderer barrier or a disk
-// save. Close one document at a time and stop at the first cancellation.
-let quitting = false;
+function notice(key, detail) {
+  const message = {type:'workspaceNotice', key, detail};
+  const doc = tabs.last()?.active;
+  if (doc) send(doc, message);
+  else startPage?.contents.send('native-message', message);
+}
+
+// The array is in stacking order. Its last group is the most recently used
+// document window, even when About or Help currently has keyboard focus.
+function workspaceWindows() {
+  return tabs.windows().map(win => ({
+    bounds:win.getNormalBounds(), selected:win.tabs.indexOf(win.active), tabs:win.tabs
+  }));
+}
+
+function workspaceChanged() {
+  generation++;
+  if (!initialized || quitting || writing) return;
+  clearTimeout(timer);
+  saveDue ??= Date.now() + 3000;
+  timer = setTimeout(checkpoint, Math.min(500,saveDue - Date.now()));
+}
+
+function checkpoint() {
+  saveDue = undefined;
+  const version = generation;
+  writing = workspace.save(workspaceWindows()).then(() => {
+    if (saveFailed) notice(null);
+    saveFailed = false;
+  }).catch(() => {
+    notice('workspaceSaveFailed');
+    saveFailed = true;
+  }).finally(() => {
+    writing = undefined;
+    if (generation !== version) workspaceChanged();
+  });
+}
+
+// Before terminating, drain renderer edits (including segmented paste and
+// replace), then checkpoint all windows in one transaction. A later input
+// during a large write invalidates the barrier and must also be persisted.
+async function flushWorkspace() {
+  clearTimeout(timer);
+  saveDue = undefined;
+  await startup;
+  await writing;
+  for (;;) {
+    const selected = [...documents.values()];
+    for (const doc of selected) {
+      if (doc.win.closing || doc.reloading || doc.exportingPDF) return false;
+      if (doc.saving && !await doc.saving.done) return false;
+    }
+    const version = generation;
+    for (const doc of selected) if (doc.ready) await snapshot(doc);
+    if (version !== generation) continue;
+    writing = workspace.save(workspaceWindows());
+    try { await writing; }
+    finally { writing = undefined; }
+    await preferencesQueue;
+    if (version !== generation) continue;
+    for (const doc of selected) if (doc.ready) await snapshot(doc);
+    if (version === generation && selected.every(doc => !doc.saving && !doc.reloading &&
+        !doc.exportingPDF && !doc.win.closing)) return true;
+  }
+}
+
+function finishQuit() {
+  leaving = true;
+  for (const win of tabs.windows()) win.destroy();
+  app.quit();
+}
+
 app.on('before-quit', event => {
-  if (!documents.size) return;
+  if (!startup || leaving) return;
   event.preventDefault();
   if (quitting) return;
   quitting = true;
   void (async () => {
     try {
-      for (const doc of [...documents.values()]) {
-        if (!documents.has(doc.id)) continue;
-        await tabs.close(doc);
-        if (documents.has(doc.id)) return;
+      if (await flushWorkspace()) finishQuit();
+    } catch (error) {
+      if (documents.size) {
+        saveFailed = true;
+        notice('workspaceSaveFailed', localizedError(error));
+      } else {
+        // A write failure after the user explicitly closed the last tab
+        // must not leave an invisible process with no way to retry or exit.
+        const choice = await dialog.showMessageBox({type:'warning', message:t('workspaceClearFailed'),
+          detail:localizedError(error), buttons:[t('cancel'),t('quit')], defaultId:0, cancelId:0});
+        if (choice.response === 1 && !documents.size) finishQuit();
+        else if (!tabs.last()) await showStartPage();
       }
-      if (!documents.size) app.quit();
-    } finally { quitting = false; }
+    } finally {
+      if (!leaving) {
+        quitting = false;
+        workspaceChanged();
+      }
+    }
   })();
 });
-app.on('window-all-closed',()=>{if (!quitting) app.quit();});
+app.on('window-all-closed',()=>{if (!quitting && !leaving) app.quit();});
 function documentArgs(args) {return args.slice(app.isPackaged?1:2).filter(arg=>!arg.startsWith('-')&&/\.(md|markdown|mdown|txt)$/i.test(arg)).map(file=>file.startsWith('file:')?fileURLToPath(file):path.resolve(file));}
-function send(doc,message){if(!doc.win.isDestroyed()&&!doc.view.webContents.isDestroyed())doc.view.webContents.send('native-message',message);}
+function send(doc,message){if(doc.view&&!doc.win.isDestroyed()&&!doc.view.webContents.isDestroyed())doc.view.webContents.send('native-message',message);}
 function updateTitle(doc){doc.lastDirty = doc.dirty; tabs.refresh(doc.win);}
-function closeSource(source) { if (source) void source.close().catch(() => {}); }
+function closeSource(source) {
+  // A checkpoint may still hold an immutable snapshot of this open cache.
+  if (source) void Promise.resolve(writing).catch(()=>{}).then(()=>source.close()).catch(()=>{});
+}
 
 async function readSource(doc, {sourceId, request, start, length, version}) {
   if (typeof sourceId !== 'string' || !Number.isSafeInteger(request)) return;
@@ -111,6 +203,7 @@ async function editSource(doc, message) {
   try { await doc.editSource(message); }
   catch (error) { reply.error = localizedError(error); }
   if (!documents.has(doc.id)) return;
+  workspaceChanged();
   if (doc.dirty !== doc.lastDirty) updateTitle(doc);
   send(doc, reply);
 }
@@ -118,6 +211,7 @@ async function editSource(doc, message) {
 async function documentChanged(doc, message) {
   const accepted = await doc.changed(message);
   if (!documents.has(doc.id)) return;
+  workspaceChanged();
   if (accepted === false) send(doc, {type:'requestResync'});
   if (doc.lastDirty !== doc.dirty) updateTitle(doc);
 }
@@ -144,6 +238,7 @@ async function chooseOpen(win) {
 // Round-trip even for disk documents. This orders native menu actions after
 // all edits already posted by the renderer without transferring its contents.
 function snapshot(doc) {
+  if (doc.deferred) return materialize(doc).then(() => snapshot(doc));
   if (!doc.ready) return doc.capture(doc.source ? {sourceId:doc.source.id, version:doc.source.version} : {text:doc.text});
   return new Promise((resolve, reject) => {
     const action = randomUUID();
@@ -155,7 +250,10 @@ function snapshot(doc) {
       clearTimeout(timer);
       doc.requests.delete(action);
       if (message.failed) reject(new Error(t(message.replacement ? 'documentFailed' : 'pasteFailed')));
-      else resolve(doc.capture(message));
+      else {
+        if (!doc.source && message.text !== doc.text) workspaceChanged();
+        resolve(doc.capture(message));
+      }
     }});
     send(doc, {type:'requestContent', action});
   });
@@ -194,6 +292,7 @@ async function writeDocument(doc, saveAs, task) {
     const renamed = doc.file !== file;
     doc.saved(saved);
     doc.file=file;doc.format.hash=hash;updateTitle(doc);app.addRecentDocument(file);
+    workspaceChanged();
     if (renamed) makeMenu();
     const state = saved.state || saved.original;
     const identity = state ? {sourceId:saved.id || doc.source.id, version:state.version} : {};
@@ -223,6 +322,7 @@ async function reloadDocument(doc) {
     if (before.revision !== doc.revision) throw new Error(t('changedAgain'));
     closeSource(doc.source);
     doc.replace(next);
+    workspaceChanged();
     next = null;
     Object.assign(result, doc.content);
     updateTitle(doc);
@@ -294,11 +394,98 @@ async function showStartPage() {
   if (!win.isDestroyed() && !win.active) win.show();
 }
 
+function documentSession(file, initial, layout = 'preview') {
+  return Object.assign(new DocumentSession(initial), {
+    file, layout, id:++nextDocument, token:randomUUID(), requests:new Map(), closing:false, ready:false
+  });
+}
+
+// Restored background tabs have durable IDs before they have renderers.
+// IPC sender identity is checked independently of the document's UI ID.
+function mount(doc) {
+  doc.view = createAppView(UI);
+  const contents = doc.view.webContents;
+  renderers.set(contents, doc);
+  contents.on('render-process-gone',()=>{
+    if (documents.has(doc.id) && !doc.win.isDestroyed()) {
+      tabs.focus(doc);
+      void errorBox(doc,new Error(t('editorStopped')));
+    }
+  });
+  doc.loaded = contents.loadURL(UI).catch(error => {
+    if (documents.has(doc.id)) void errorBox(doc,error);
+  });
+}
+
+function materialize(doc) {
+  if (!doc.deferred) return;
+  return doc.restoring ??= workspace.restore(doc).then(warning => {
+    if (!documents.has(doc.id)) { closeSource(doc.source); return; }
+    doc.warning = warning;
+    workspaceChanged();
+  }).finally(() => { doc.restoring = null; });
+}
+
+async function present(doc) {
+  try {
+    await materialize(doc);
+    await doc.settled();
+  } catch {
+    if (documents.has(doc.id)) {
+      tabs.forget(doc);
+      notice(doc.dirty ? 'workspaceDraftFailed' : 'workspaceSkipped', doc.file);
+    }
+    return;
+  }
+  if (!documents.has(doc.id)) return;
+  doc.ready = true;
+  updateTitle(doc);
+  send(doc, viewPreferences());
+  send(doc, {type:'document', ...doc.content, layout:doc.layout, hasFile:!!doc.file,
+    base:'markdownre://document/' + doc.token + '/'});
+  if (doc.warning) send(doc, {type:'workspaceNotice', key:doc.warning, detail:doc.file});
+}
+
+async function restoreWorkspace() {
+  let groups, warning;
+  const opened = [];
+  try { groups = await workspace.read(); }
+  catch { return 'workspaceRestoreFailed'; }
+  for (const group of groups) {
+    const docs = group.tabs.map(tab => documentSession(tab.file, {deferred:tab}, tab.layout));
+    while (docs.length) {
+      const selected = Math.min(group.selected, docs.length - 1);
+      const doc = docs[selected];
+      try { doc.warning = await workspace.restore(doc); }
+      catch {
+        warning = doc.dirty ? 'workspaceDraftFailed' : 'workspaceSkipped';
+        docs.splice(selected,1);
+        continue;
+      }
+      for (const tab of docs) documents.set(tab.id,tab);
+      const win = tabs.restore(docs, selected, group.bounds);
+      await doc.loaded;
+      if (!win.isDestroyed()) opened.push(win);
+      break;
+    }
+  }
+  if (opened.length) {
+    makeMenu();
+    const front = opened.pop();
+    for (const win of opened) win.showInactive();
+    tabs.focus(front.active);
+  }
+  return warning;
+}
+
 async function openDocument(file, win){
   let pending, doc;
   try {
     if (win?.isDestroyed() || win?.closing) return;
     if (file) {
+      // The original may be missing while a recovered tab is still open.
+      const recovered = [...documents.values()].find(item => item.file === file);
+      if (recovered) { tabs.focus(recovered); return; }
       file=await fs.realpath(file);
       if (win?.isDestroyed() || win?.closing) return;
       const existing=[...documents.values()].find(doc=>doc.file===file);
@@ -309,11 +496,8 @@ async function openDocument(file, win){
     // Another request might have opened the same file while we decoded it.
     const duplicate = file && [...documents.values()].find(item => item.file === file);
     if (duplicate) { tabs.focus(duplicate); return; }
-    const view=createAppView(UI);
-    const contents=view.webContents;
-    doc=Object.assign(new DocumentSession(pending), {view,id:contents.id,file,token:randomUUID(),requests:new Map(),closing:false,ready:false});
+    doc=documentSession(file,pending);
     documents.set(doc.id,doc);
-    contents.on('render-process-gone',()=>{if(!doc.win.isDestroyed()){tabs.focus(doc);void errorBox(doc,new Error(t('editorStopped')));}});
     tabs.add(doc,win);
     pending = null;
     makeMenu();
@@ -321,7 +505,7 @@ async function openDocument(file, win){
     // background tab finishes loading after the user has switched windows.
     const firstShow = !doc.win.isVisible() && !doc.win.isMinimized();
     if (!firstShow && !doc.win.isFocused()) tabs.focus(doc);
-    await contents.loadURL(UI);
+    await doc.loaded;
     if (!documents.has(doc.id)) return;
     if(firstShow && doc.win.active===doc)tabs.focus(doc);
     if(file)app.addRecentDocument(file);
@@ -434,21 +618,18 @@ async function start(){
       if (message.type==='newDocument' && !startPage.win.active) void openDocument(undefined,startPage.win);
       return;
     }
-    const doc=documents.get(event.sender.id);
-    if (!doc || event.senderFrame.url!==UI) return;
+    const doc=renderers.get(event.sender);
+    if (!doc || !documents.has(doc.id) || event.senderFrame.url!==UI) return;
     switch(message.type){
       case 'tab':tabs.handle(doc,message);break;
       case 'displayReady':tabs.displayReady(doc);break;
-      case 'ready': {
-        void doc.settled().then(() => {
-          if (!documents.has(doc.id)) return;
-          doc.ready = true;
-          updateTitle(doc);
-          send(doc, viewPreferences());
-          send(doc, {type:'document', ...doc.content, hasFile:!!doc.file, base:`markdownre://document/${doc.token}/`});
-        });
+      case 'ready':void present(doc);break;
+      case 'layout':
+        if (layouts.has(message.layout) && message.layout !== doc.layout) {
+          doc.layout = message.layout;
+          workspaceChanged();
+        }
         break;
-      }
       case 'readSource':void readSource(doc, message);break;
       case 'copySource':void copySource(doc, message);break;
       case 'stageSource':void stageSource(doc, message);break;
@@ -468,6 +649,11 @@ async function start(){
     }
   });
   makeMenu();
+  workspace = new WorkspaceStore(app.getPath('userData'));
+  const warning = await restoreWorkspace();
   for (const file of [...earlyFiles,...documentArgs(process.argv)]) await openDocument(file);
   if (!tabs.last()) await showStartPage();
+  if (warning) notice(warning);
+  initialized = true;
+  if (documents.size || warning) workspaceChanged();
 }
