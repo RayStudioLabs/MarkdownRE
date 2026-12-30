@@ -154,3 +154,32 @@ let preserved = try Data(contentsOf:store.file)
 reject { try links.save(WorkspaceState()) }
 reject { _ = try links.load() }
 try check(Data(contentsOf:store.file) == preserved)
+
+// A blocked profile at startup should recover without a restart once it is writable.
+let retryFolder = root.appendingPathComponent("retry")
+let retry = WorkspaceStore(in:retryFolder)
+try Data("occupied".utf8).write(to:retryFolder)
+reject { _ = try retry.load() }
+try fm.removeItem(at:retryFolder)
+try fm.createDirectory(at:retryFolder,withIntermediateDirectories:false)
+try retry.save(window([empty,tab("inactive")]))
+let inactive = try retry.load()
+let inactiveBody = retry.bodyURL(inactive.windows[0].tabs[1].body!.id)
+let lastGood = try Data(contentsOf:retry.file)
+let savedBody = try Data(contentsOf:inactiveBody)
+try fm.removeItem(at:inactiveBody)
+do {
+    try retry.save(inactive)
+    fatalError("Published a missing inactive draft")
+} catch let missing as UnavailableWorkspaceDraft {
+    try check(missing.position == 2)
+}
+try check(Data(contentsOf:retry.file) == lastGood)
+var changedBody = savedBody
+changedBody[changedBody.count-1] ^= 1
+try changedBody.write(to:inactiveBody)
+reject { try retry.save(inactive) }
+try check(Data(contentsOf:retry.file) == lastGood)
+try savedBody.write(to:inactiveBody,options:.atomic)
+try retry.save(inactive)
+try check(small(retry.restore(inactive.windows[0].tabs[1])) == "inactive")

@@ -32,8 +32,9 @@ if (window.desktopBridge && new URLSearchParams(location.search).has('start')) {
   $('#start-new').onclick = () => bridge('newDocument');
 }
 $('#dismiss-notice').onclick = () => { $('#workspace-notice').hidden = true; };
-function workspaceNotice({key, detail}) {
+function workspaceNotice({key, detail, clear}) {
   const notice = $('#workspace-notice');
+  if (clear && $('#workspace-message').dataset.i18nText !== clear) return;
   notice.hidden = !key;
   if (!key) return;
   const label = $('#workspace-message');
@@ -492,7 +493,21 @@ splitter.addEventListener('pointermove',event=>{
 });
 splitter.addEventListener('pointerup',()=>bridge('ratios',{horizontal:state.horizontal,vertical:state.vertical}));
 $('#preview').addEventListener('click',event=>{const link=event.target.closest('a');if(link){const href=link.getAttribute('href');if(href && !href.startsWith('#')) {event.preventDefault();bridge('openLink',{href});}}});
+// Keep the pre-quit focus while pending paste and replace operations drain.
+// A reload owns its own inert state, and a late reply from an earlier close
+// must never unlock a newer one.
+let editingPause;
 window.receiveNative = (message) => {
+  if (message.type === 'pauseEditing' && !$('#app').inert) {
+    editingPause = {token:message.token, focus:document.activeElement};
+    $('#app').inert = true;
+  }
+  if (message.type === 'resumeEditing' && editingPause && editingPause.token === message.token) {
+    const {focus} = editingPause;
+    editingPause = undefined;
+    $('#app').inert = false;
+    focus?.focus({preventScroll:true});
+  }
   if (message.type === 'sourceRange' || message.type === 'sourceEdited' || message.type === 'sourceStaged' || message.type === 'sourceCopied') {
     state.source?.receive(message);
     return;

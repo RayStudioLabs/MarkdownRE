@@ -54,6 +54,14 @@ function capture(doc) {
   return {doc, tab, value};
 }
 
+class UnavailableWorkspaceDraft extends Error {
+  constructor(file, position) {
+    super('Missing or damaged recovery file');
+    this.file = file;
+    this.position = position;
+  }
+}
+
 class WorkspaceStore {
   #hash = null;
   #bodies = new Map();
@@ -109,6 +117,17 @@ class WorkspaceStore {
     if (this.#preserve.has(body.name)) return;
     const file = await this.#matchingPath(body);
     if (file) await fs.unlink(file);
+  }
+
+  async #validDraft(body) {
+    if (await this.#matchingPath(body)) return true;
+    // A copied profile can have different file identities. Only rehash
+    // these exceptional cases, without constructing an editor or cache.
+    try {
+      const file = await this.#bodyPath(body.name);
+      const before = identity(await regularFile(file));
+      return await fileHash(file) === body.hash && before === identity(await regularFile(file));
+    } catch { return false; }
   }
 
   async #write(value) {
@@ -171,7 +190,9 @@ class WorkspaceStore {
     const captured = windows.map(({bounds, selected, tabs}) => ({bounds, selected, tabs:tabs.map(capture)}));
     const created = [], current = new Map();
     try {
-      for (const win of captured) for (const {doc, tab, value} of win.tabs) {
+      for (const win of captured) for (const [index, {doc, tab, value}] of win.tabs.entries()) {
+        if (!doc && tab.dirty && !await this.#validDraft(tab.body))
+          throw new UnavailableWorkspaceDraft(tab.file, index + 1);
         if (doc && (tab.file || tab.dirty)) {
           const previous = this.#cache.get(doc);
           if (previous?.value === value && await this.#matchingPath(previous.body)) tab.body = previous.body;
@@ -209,4 +230,4 @@ class WorkspaceStore {
   }
 }
 
-module.exports = {WorkspaceStore, layouts};
+module.exports = {WorkspaceStore, UnavailableWorkspaceDraft, layouts};

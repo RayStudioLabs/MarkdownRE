@@ -182,6 +182,12 @@ case "restore":
     shown(updated)
     precondition(!updated.isEdited && updated.text == "Updated externally")
     let recovered = file(missing)
+    // It was clean at shutdown, but the original has since disappeared.
+    // Closing it without first viewing it must not discard the only copy.
+    let cancel = Timer(timeInterval:0.1, repeats:false) { _ in NSApp.stopModal(withCode:.alertSecondButtonReturn) }
+    RunLoop.main.add(cancel, forMode:.modalPanel)
+    first.closeTab(recovered)
+    wait("protect the unloaded recovery copy") { !cancel.isValid && first.tabs.contains(recovered) }
     recovered.show()
     shown(recovered)
     precondition(recovered.isEdited && recovered.text == "Missing file")

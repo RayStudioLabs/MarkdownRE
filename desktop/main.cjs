@@ -5,7 +5,7 @@ const {randomUUID}=require('node:crypto');
 const {fileURLToPath}=require('node:url');
 const {encodeDocument,fileHash,atomicSave,confinedPath}=require('./files.cjs');
 const {openDocumentFile,DocumentSession}=require('./document-cache.cjs');
-const {WorkspaceStore, layouts} = require('./workspace.cjs');
+const {WorkspaceStore, UnavailableWorkspaceDraft, layouts} = require('./workspace.cjs');
 const {openDefaultAppSettings}=require('./windows/default-app.cjs');
 const UI='markdownre://ui/index.html';
 const START_PAGE=UI+'?start';
@@ -33,6 +33,7 @@ const themes=new Set(['dark-background','light-background','smoooooth','solarize
 let preferences={theme:'solarized-light',horizontal:0.5,vertical:0.5,language:'system'},preferencesQueue=Promise.resolve();
 const earlyFiles=[];
 let startup, workspace, initialized = false, quitting = false, leaving = false;
+let openings = Promise.resolve(), quitToken;
 let generation = 0, timer, saveDue, writing, saveFailed = false;
 protocol.registerSchemesAsPrivileged([{scheme:'markdownre',privileges:{standard:true,secure:true,supportFetchAPI:true,allowServiceWorkers:false}}]);
 if(!app.requestSingleInstanceLock()) {app.quit();} else {
@@ -40,19 +41,40 @@ if(!app.requestSingleInstanceLock()) {app.quit();} else {
     dialog.showErrorBox(t('startupFailed'),localizedError(error));
     finishQuit();
   });
-  app.on('second-instance',async (_event,args,cwd)=>{
-    await startup;
+  app.on('second-instance',(_event,args,cwd)=>queueOpen(async ()=>{
     const files=documentArgs(args,cwd);
     if(files.length)for(const file of files)await openDocument(file);
     else tabs.last()?.focus();
+  }));
+  app.on('open-file',(event,file)=>{
+    event.preventDefault();
+    if (app.isReady()) void queueOpen(()=>openDocument(file));
+    else earlyFiles.push(file);
   });
-  app.on('open-file',(event,file)=>{event.preventDefault();if(app.isReady())void startup.then(()=>openDocument(file));else earlyFiles.push(file);});
+}
+
+// Queue whole batches, including the asynchronous file picker. Quit must
+// see requests that haven't finished resolving paths or reading pages yet.
+function queueOpen(request) {
+  openings = openings.then(()=>startup).then(request).catch(error=>{
+    dialog.showErrorBox(t('openFailed'),localizedError(error));
+  });
+  return openings;
 }
 function notice(key, detail) {
   const message = {type:'workspaceNotice', key, detail};
   const doc = tabs.last()?.active;
-  if (doc) send(doc, message);
+  if (doc && !doc.ready) doc.pendingNotice = message;
+  else if (doc) send(doc, message);
   else startPage?.contents.send('native-message', message);
+}
+
+function reportSaveFailure(error) {
+  saveFailed = true;
+  const detail = error instanceof UnavailableWorkspaceDraft
+    ? t('workspaceDraftFailed') + ' ' + (error.file ? path.basename(error.file) : t('untitled')) + ' (' + error.position + ')'
+    : localizedError(error);
+  notice('workspaceSaveFailed', detail);
 }
 
 // The array is in stacking order. Its last group is the most recently used
@@ -75,12 +97,16 @@ function checkpoint() {
   saveDue = undefined;
   const version = generation;
   writing = workspace.save(workspaceWindows()).then(() => {
-    if (saveFailed) notice(null);
+    if (saveFailed) {
+      const message = {type:'workspaceNotice', clear:'workspaceSaveFailed'};
+      for (const doc of documents.values()) {
+        if (doc.pendingNotice?.key === message.clear) doc.pendingNotice = null;
+        if (doc.ready) send(doc,message);
+      }
+      startPage?.contents.send('native-message',message);
+    }
     saveFailed = false;
-  }).catch(() => {
-    notice('workspaceSaveFailed');
-    saveFailed = true;
-  }).finally(() => {
+  }).catch(reportSaveFailure).finally(() => {
     writing = undefined;
     if (generation !== version) workspaceChanged();
   });
@@ -95,6 +121,9 @@ async function flushWorkspace() {
   await startup;
   await writing;
   for (;;) {
+    const pending = openings;
+    await pending;
+    if (pending !== openings) continue;
     const selected = [...documents.values()];
     for (const doc of selected) {
       if (doc.win.closing || doc.reloading || doc.exportingPDF) return false;
@@ -102,14 +131,14 @@ async function flushWorkspace() {
     }
     const version = generation;
     for (const doc of selected) if (doc.ready) await snapshot(doc);
-    if (version !== generation) continue;
+    if (version !== generation || pending !== openings) continue;
     writing = workspace.save(workspaceWindows());
     try { await writing; }
     finally { writing = undefined; }
     await preferencesQueue;
-    if (version !== generation) continue;
+    if (version !== generation || pending !== openings) continue;
     for (const doc of selected) if (doc.ready) await snapshot(doc);
-    if (version === generation && selected.every(doc => !doc.saving && !doc.reloading &&
+    if (pending === openings && version === generation && selected.every(doc => !doc.saving && !doc.reloading &&
         !doc.exportingPDF && !doc.win.closing)) return true;
   }
 }
@@ -125,13 +154,14 @@ app.on('before-quit', event => {
   event.preventDefault();
   if (quitting) return;
   quitting = true;
+  quitToken = randomUUID();
+  for (const doc of documents.values()) if (doc.ready) send(doc,{type:'pauseEditing',token:quitToken});
   void (async () => {
     try {
       if (await flushWorkspace()) finishQuit();
     } catch (error) {
       if (documents.size) {
-        saveFailed = true;
-        notice('workspaceSaveFailed', localizedError(error));
+        reportSaveFailure(error);
       } else {
         // A write failure after the user explicitly closed the last tab
         // must not leave an invisible process with no way to retry or exit.
@@ -142,6 +172,8 @@ app.on('before-quit', event => {
       }
     } finally {
       if (!leaving) {
+        for (const doc of documents.values()) if (doc.ready) send(doc,{type:'resumeEditing',token:quitToken});
+        quitToken = undefined;
         quitting = false;
         workspaceChanged();
       }
@@ -231,10 +263,11 @@ async function chooseOpen(win) {
       properties:['openFile','multiSelections'],
       filters:[{name:`Markdown / ${t('textFiles')}`,extensions:['md','markdown','mdown','txt']}]
     };
-    const result = await (win ? dialog.showOpenDialog(win,options) : dialog.showOpenDialog(options));
-    if (!result.canceled) for (const file of result.filePaths) await openDocument(file,win);
-  } catch (error) {
-    dialog.showErrorBox(t('openFailed'),localizedError(error));
+    await queueOpen(async () => {
+      if (win?.isDestroyed() || win?.closing) return;
+      const result = await (win ? dialog.showOpenDialog(win,options) : dialog.showOpenDialog(options));
+      if (!result.canceled) for (const file of result.filePaths) await openDocument(file,win);
+    });
   } finally {
     if (win) win.choosingFile = false;
   }
@@ -341,6 +374,9 @@ async function reloadDocument(doc) {
 
 async function confirmClose(doc) {
   try {
+    // If the original vanished while we were away, its recovery copy is
+    // now the only copy and must get the normal Save / Discard prompt.
+    if (doc.deferred && !doc.deferred.body && !doc.restoring) return true;
     while (doc.saving) if (!await doc.saving.done) return false;
     const before = await snapshot(doc);
     updateTitle(doc);
@@ -447,7 +483,15 @@ async function present(doc) {
   send(doc, viewPreferences());
   send(doc, {type:'document', ...doc.content, layout:doc.layout, hasFile:!!doc.file,
     base:'markdownre://document/' + doc.token + '/'});
+  if (quitting) {
+    send(doc,{type:'pauseEditing', token:quitToken});
+    generation++;
+  }
   if (doc.warning) send(doc, {type:'workspaceNotice', key:doc.warning, detail:doc.file});
+  if (doc.pendingNotice) {
+    send(doc,doc.pendingNotice);
+    doc.pendingNotice = null;
+  }
 }
 
 async function restoreWorkspace() {
@@ -636,13 +680,13 @@ async function start(){
         break;
       case 'readSource':void readSource(doc, message);break;
       case 'copySource':void copySource(doc, message);break;
-      case 'stageSource':void stageSource(doc, message);break;
+      case 'stageSource':if (quitting) generation++; void stageSource(doc, message);break;
       case 'abortSource':void doc.abortSource(message).catch(() => {});break;
-      case 'editSource':void editSource(doc, message);break;
+      case 'editSource':if (quitting) generation++; void editSource(doc, message);break;
       case 'nativeEdit':
         if (doc.win.active === doc && editCommands.has(message.command)) doc.view.webContents[message.command]();
         break;
-      case 'changed':void documentChanged(doc,message);break;
+      case 'changed':if (quitting) generation++; void documentChanged(doc,message);break;
       case 'content':doc.requests.get(message.action)?.reply(message);break;
       case 'openDocument':if(doc.win.active===doc)void chooseOpen(doc.win);break;
       case 'reloadDocument':void reloadDocument(doc);break;

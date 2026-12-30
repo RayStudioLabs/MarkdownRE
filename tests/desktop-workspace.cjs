@@ -22,10 +22,12 @@ async function waitFor(read, condition) {
   const manifest = path.join(profile,'workspace-v1.json');
   const bodies = path.join(profile,'workspace-v1.documents');
   const [a,b,c,d] = ['编辑 100%.md','B.md','C.md','D.md'].map(name=>path.join(dir,name));
+  const incoming = path.join(dir,'Incoming.md');
   await fs.writeFile(a,Buffer.from('\ufeff# Original A\r\n\r\nPrivate 😀','utf16le').swap16());
   await fs.writeFile(b,'# Original B');
   await fs.writeFile(c,'# Recovered C');
   await fs.writeFile(d,'# Extra D');
+  await fs.writeFile(incoming,'一条很长的记录\n'.repeat(100000));
   let app;
   async function launch(...files) {
     app = await _electron.launch({
@@ -34,7 +36,6 @@ async function waitFor(read, condition) {
         ...(process.env.ELECTRON_TEST_CONTAINER ? ['--no-sandbox','--disable-gpu'] : [])]
     });
   }
-  async function close() { await app.close(); app = null; }
   const read = async () => JSON.parse(await fs.readFile(manifest, 'utf8'));
   const windows = () => app.evaluate(({BaseWindow}) =>
     BaseWindow.getAllWindows().filter(win=>win.tabs).map(win=>({
@@ -94,11 +95,26 @@ async function waitFor(read, condition) {
       saved.windows.at(-1).tabs.length===3 && saved.windows.at(-1).tabs[0].dirty);
     const large = '长草稿 🌍\n'.repeat(100000) + 'END';
     await draft.evaluate(text=>{
+      // Hold one editor's reply to check the other editors cannot accept a
+      // second paste after their state has already been collected.
+      const original = window.receiveNative;
+      window.receiveNative = event => {
+        if (event.type === 'requestContent' && !window.releaseReply) {
+          window.releaseReply = () => original(event);
+        } else original(event);
+      };
       const clipboardData = new DataTransfer();
       clipboardData.setData('text/plain',text);
       document.activeElement.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
     },large);
-    await close(); // Do not wait for the asynchronous paste before quitting.
+    const exiting = app.waitForEvent('close');
+    await app.evaluate(({app})=>app.quit()); // Paste is still in flight.
+    await draft.waitForFunction(()=>!!window.releaseReply);
+    assert.ok(await page.evaluate(()=>document.getElementById('app').inert));
+    assert.ok(await draft.evaluate(()=>document.getElementById('app').inert));
+    await draft.evaluate(()=>window.releaseReply());
+    await exiting;
+    app = null;
     const firstRun = await read();
     const [back,front] = firstRun.windows;
     assert.deepEqual(back.tabs.map(tab=>tab.file),[c]);
@@ -151,13 +167,35 @@ async function waitFor(read, condition) {
     const latest = await pageFor(active.tabs[1].id);
     await latest.waitForSelector('#preview h1');
     assert.equal(await latest.locator('#preview h1').textContent(),'Latest B');
-    await close();
+    const batchDone = app.waitForEvent('close');
+    await app.evaluate(({app}, files)=>{
+      const args = app.isPackaged ? [process.execPath] : [process.execPath,app.getAppPath()];
+      app.emit('second-instance',{},[...args,...files],process.cwd());
+      app.quit(); // Before the first asynchronous open finishes.
+    },[incoming,d]);
+    await batchDone;
+    app = null;
+    const batch = (await read()).windows.at(-1);
+    assert.deepEqual(batch.tabs.slice(-2).map(t=>t.file),[incoming,d]);
+    assert.equal(batch.tabs[batch.selected].file,d);
     console.log('PASS lazy inactive tabs, selected layouts, deleted original, external edit conflict and latest clean original');
 
     await launch(c,a,b,a,d); // c's original is still missing.
     const combined = await waitFor(windows,ws=>ws.length===2 && ws.some(w=>w.activeFile===d && ready(w)));
     const primary = combined.find(w=>w.activeFile===d);
-    assert.deepEqual(primary.tabs.map(t=>t.file),[a,b,undefined,d]);
+    assert.deepEqual(primary.tabs.map(t=>t.file),[a,b,undefined,incoming,d]);
+    const hidden = primary.tabs.find(t=>t.file===incoming);
+    assert.ok(hidden.deferred && !hidden.view);
+    await fs.unlink(incoming);
+    const cancelled = await app.evaluate(({Menu,dialog},id)=>new Promise(resolve=>{
+      dialog.showMessageBox=async (_win,options)=>{resolve(options.detail);return {response:1};};
+      Menu.getApplicationMenu().getMenuItemById('close-window-'+id).click();
+    }),hidden.id);
+    assert.equal(cancelled,incoming);
+    await waitFor(windows,ws=>ws.flatMap(w=>w.tabs).some(t=>t.id===hidden.id && t.dirty));
+    await discard();
+    await menu('close-window-',hidden.id);
+    await waitFor(windows,ws=>ws.flatMap(w=>w.tabs).length===5);
     const other = combined.find(w=>w.activeFile===c);
     // A later launch may use a different working directory. A relative
     // argument should focus the already restored draft in that directory.
@@ -185,6 +223,8 @@ async function waitFor(read, condition) {
       await original.keyboard.insertText(' recovery');
       await app.evaluate(({app})=>app.quit());
       await original.waitForSelector('#workspace-message[data-i18n-text="workspaceSaveFailed"]');
+      await original.waitForFunction(()=>!document.getElementById('app').inert && document.activeElement.closest('.monaco-editor'));
+      await original.keyboard.insertText(' resumed');
       assert.deepEqual(await fs.readFile(manifest),old);
       assert.equal((await windows())[0].tabs.length,3);
     } finally {
@@ -203,7 +243,7 @@ async function waitFor(read, condition) {
     const [lastWindow] = await waitFor(windows,ws=>ws.length===1 && ready(ws[0]));
     assert.equal(lastWindow.activeFile,d);
     const lastPage = await pageFor(lastWindow.active);
-    await lastPage.waitForFunction(()=>document.querySelector('.view-lines')?.innerText.includes('recovery'));
+    await lastPage.waitForFunction(()=>document.querySelector('.view-lines')?.innerText.replaceAll('\u00a0',' ').includes('recovery resumed'));
     await discard();
     for (const tab of lastWindow.tabs.slice(0,-1)) {
       await menu('close-window-',tab.id);

@@ -55,6 +55,11 @@ struct RestoredDocument {
     let notice: String?
 }
 
+struct UnavailableWorkspaceDraft: Error {
+    let name: String?
+    let position: Int
+}
+
 final class WorkspaceStore {
     let file: URL
     private let directory: URL
@@ -205,7 +210,15 @@ final class WorkspaceStore {
     }
 
     func save(_ snapshot: WorkspaceState) throws {
-        guard canWrite else { throw CocoaError(.fileWriteUnknown) }
+        if !canWrite {
+            // A removable volume or blocked profile might now be available.
+            // An existing, unreadable session must never be overwritten.
+            var info = stat()
+            guard manifestRevision == nil, lstat(file.path, &info) != 0 && errno == ENOENT else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            canWrite = true
+        }
         let manager = FileManager.default
         let folder = file.deletingLastPathComponent()
         try manager.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -234,10 +247,13 @@ final class WorkspaceStore {
                                   DocumentRevision(url) == revision else { throw error }
                             tab.body = nil
                         }
+                    } else if tab.modified {
+                        // Never publish a broken reference to a lazy draft.
+                        // The common case above needs only its file stamp.
+                        guard let body = tab.body, (try? verifyBody(body)) != nil else {
+                            throw UnavailableWorkspaceDraft(name:tab.url?.lastPathComponent, position:j+1)
+                        }
                     }
-                    // An unselected restored tab has no payload: keep its
-                    // existing reference without loading it or copying it.
-                    guard !tab.modified || tab.body != nil else { throw CocoaError(.fileWriteUnknown) }
                     next[tab.token] = tab.body
                     state.windows[i].tabs[j].body = tab.body
                 }
@@ -253,7 +269,7 @@ final class WorkspaceStore {
         committed = next
     }
 
-    private func readBody(_ body: WorkspaceBody) throws -> DocumentSource {
+    private func verifyBody(_ body: WorkspaceBody) throws -> DocumentRevision {
         let url = bodyURL(body.id)
         guard isDirectory(directory), let original = stamp(url), original.size == body.stamp.size else {
             throw CocoaError(.fileReadCorruptFile)
@@ -266,7 +282,15 @@ final class WorkspaceStore {
             hash.update(data: bytes)
             return true
         }) {}
-        guard Data(hash.finalize()) == body.checksum else { throw CocoaError(.fileReadCorruptFile) }
+        guard Data(hash.finalize()) == body.checksum, stamp(url) == original else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return original
+    }
+
+    private func readBody(_ body: WorkspaceBody) throws -> DocumentSource {
+        let url = bodyURL(body.id)
+        let original = try verifyBody(body)
         let result = try DocumentSource.read(url, requirePaging: true)
         guard stamp(url) == original else { throw CocoaError(.fileReadCorruptFile) }
         return result

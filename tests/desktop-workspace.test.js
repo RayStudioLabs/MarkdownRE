@@ -238,3 +238,32 @@ test('an unreadable manifest is preserved and cannot name arbitrary recovery pat
   assert.equal(await fs.readFile(path.join(dir,backup),'utf8'),bytes);
   assert.equal(await fs.readFile(file,'utf8'),'unrelated');
 });
+
+test('an unavailable lazy draft prevents publication until its original bytes return',async t=>{
+  const {dir, store, session, deferred, recovery} = await fixture(t);
+  const draft = session();
+  await draft.changed({text:'inactive'});
+  await store.save([group(draft,session())]);
+  const writer = new WorkspaceStore(dir);
+  const [saved] = await writer.read();
+  const tabs = saved.tabs.map(deferred);
+  await writer.restore(tabs[1]);
+  const copy = recovery(saved.tabs[0]);
+  const previous = await fs.readFile(writer.manifest);
+  const contents = await fs.readFile(copy);
+  await fs.unlink(copy);
+  const save = () => writer.save([group(...tabs)]);
+  await assert.rejects(save(), error=>error.position===1);
+  assert.deepEqual(await fs.readFile(writer.manifest),previous);
+  const corrupt = Buffer.from(contents);
+  corrupt[corrupt.length-1] ^= 1;
+  await fs.writeFile(copy,corrupt);
+  await assert.rejects(save(),error=>error.position===1);
+  assert.deepEqual(await fs.readFile(writer.manifest),previous);
+  await fs.writeFile(copy,contents);
+  await save();
+  assert.ok(tabs[0].deferred);
+  assert.equal(tabs[0].text,undefined);
+  await writer.restore(tabs[0]);
+  assert.equal(tabs[0].text,'inactive');
+});

@@ -526,7 +526,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         guard tabs.contains(doc) else { return }
         // Closing a tab explicitly, including the very last one, removes it
         // from the session. The native window close button has its own path.
-        if doc.isEdited && doc.pendingRestore != nil {
+        if doc.needsRestoreForClose {
             doc.whenLoaded { [weak self, weak doc] in
                 if let doc { self?.closeTab(doc) }
             }
@@ -648,7 +648,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         }
         // Saving a still-lazy draft needs its contents and original encoding.
         // Resolve one at a time, and stop if the user rearranges the group.
-        if let pending = tabs.first(where: { $0.isEdited && $0.pendingRestore != nil }) {
+        if let pending = tabs.first(where: \.needsRestoreForClose) {
             let order = tabs.map(\.tabID)
             pending.whenLoaded { [weak self] in
                 guard let self, self.tabs.map(\.tabID) == order else { return }
@@ -887,6 +887,14 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         owner.restoreTab(self, from: tab)
     }
 
+    fileprivate var needsRestoreForClose: Bool {
+        guard let tab = pendingRestore else { return false }
+        if tab.modified || restoring { return true }
+        // A formerly clean tab can now hold the only readable copy.
+        guard tab.body != nil, let url = tab.url else { return false }
+        return tab.revision == nil || DocumentRevision(url) != tab.revision
+    }
+
     fileprivate func whenLoaded(_ action: @escaping () -> Void) {
         if pendingRestore == nil { action(); return }
         onLoad.append(action)
@@ -918,6 +926,11 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             send(["type":"workspaceNotice", "key":key, "detail":detail])
             notice = nil
         }
+    }
+
+    fileprivate func clearSaveNotice() {
+        if notice?.0 == "workspaceSaveFailed" { notice = nil }
+        if ready { send(["type":"workspaceNotice", "clear":"workspaceSaveFailed"]) }
     }
 
     private func contentChanged() {
@@ -1366,7 +1379,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             deferred(ok)
             if closing {
                 for doc in editors where doc.ready {
-                    doc.web.evaluateJavaScript("window.__markdownREClosing?.resume('\(token)')")
+                    doc.send(["type":"resumeEditing", "token":token])
                 }
             }
         }
@@ -1407,17 +1420,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             // Freeze only closing editors. Resume the same element on cancel
             // without interfering with a reload that already owns inert.
             doc.web.callAsyncJavaScript("""
-                const app = document.getElementById('app');
-                if (closing && app && !app.inert) {
-                    const focus = document.activeElement;
-                    window.__markdownREClosing = {resume(id) {
-                        if (id !== token) return;
-                        delete window.__markdownREClosing;
-                        app.inert = false;
-                        focus?.focus({preventScroll:true});
-                    }};
-                    app.inert = true;
-                }
+                if (closing) window.receiveNative({type:'pauseEditing', token});
                 window.receiveNative({type:'requestContent', action:token});
                 """, arguments:["closing":closing, "token":token], in:nil, in:.page) { [weak doc] result in
                 guard let doc = doc, let check = doc.checkpoint, check.token == token else { return }
@@ -2080,13 +2083,18 @@ extension AppDelegate {
             RunLoop.main.perform(inModes:[.default, .modalPanel]) {
                 switch result {
                 case .success:
+                    if self.reportedSaveError { self.windows.forEach { $0.clearSaveNotice() } }
                     self.reportedSaveError = false
                     completion(true)
                 case .failure(let error):
                     if !self.reportedSaveError || self.savingToClose {
                         self.reportedSaveError = true
                         let selected = self.lastGroup?.selected ?? self.windows.last
-                        selected?.showNotice("workspaceSaveFailed", detail:error.localizedDescription)
+                        let detail: String
+                        if let draft = error as? UnavailableWorkspaceDraft {
+                            detail = "\(tr("workspaceDraftFailed")) \(draft.name ?? tr("untitled")) (\(draft.position))"
+                        } else { detail = error.localizedDescription }
+                        selected?.showNotice("workspaceSaveFailed", detail:detail)
                     }
                     completion(false)
                 }
