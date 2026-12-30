@@ -53,6 +53,28 @@ const path = require('node:path');
     await page.mouse.move(x, track.y + slider.height / 2 + (track.height - slider.height) * fraction, {steps:6});
     await page.mouse.up();
   };
+  const dragMiddle = async () => {
+    await drag(.5);
+    // The page metadata can change a frame before Monaco paints the rows.
+    // Read the click position and gutter from the same rendered frame.
+    const handle = await page.waitForFunction(() => {
+      const el = document.getElementById('editor');
+      const first = +el.dataset.firstLine;
+      if (!(47500 < first && first < 51500) || el.hasAttribute('aria-busy')) return;
+      const view = el.getBoundingClientRect();
+      for (const line of el.querySelectorAll('.view-line')) {
+        const record = line.textContent.match(/Record-(\d+)/)?.[1];
+        if (!record || +record < first || +record >= first + 1024) continue;
+        const box = line.getBoundingClientRect();
+        if (box.top <= view.top + 50 || box.bottom >= view.bottom - 50) continue;
+        const number = [...el.querySelectorAll('.line-numbers')].find(n =>
+          Math.abs(n.getBoundingClientRect().top - box.top) < 2);
+        if (number) return {record, number:number.textContent, x:box.left + 3, y:box.top + box.height/2};
+      }
+    });
+    try { return await handle.jsonValue(); }
+    finally { await handle.dispose(); }
+  };
   const paste = text => page.evaluate(text => {
     const data = new DataTransfer();
     data.setData('text/plain', text);
@@ -105,21 +127,7 @@ const path = require('node:path');
     assert.equal(+(await editor.getAttribute('data-lines')), 100000);
     assert.equal(await editor.getAttribute('data-first-line'), '1');
     await readStats();
-    await drag(.5);
-    await page.waitForFunction(() => {
-      const value = +document.querySelector('#editor').dataset.firstLine;
-      return 47500 < value && value < 51500;
-    });
-    const candidate = await editor.evaluate(el => {
-      const view = el.getBoundingClientRect();
-      const line = [...el.querySelectorAll('.view-line')].find(n => {
-        const pos = n.getBoundingClientRect();
-        return pos.top > view.top + 50 && pos.bottom < view.bottom - 50 && n.textContent.includes('Record-');
-      });
-      const box = line.getBoundingClientRect();
-      const number = [...el.querySelectorAll('.line-numbers')].find(n => Math.abs(n.getBoundingClientRect().top - box.top) < 2);
-      return {record:line.textContent.match(/Record-(\d+)/)[1], number:number?.textContent, x:box.left + 3, y:box.top + box.height/2};
-    });
+    const candidate = await dragMiddle();
     const mid = Number(candidate.record) - 1;
     assert.equal(+candidate.number, mid + 1, 'global line number after dragging');
     await page.mouse.click(candidate.x, candidate.y);
@@ -179,13 +187,6 @@ const path = require('node:path');
     await locate('替换 😀');
     assert.equal(await editor.getAttribute('data-lines'), '100000');
     // Scrolling a caret off screen must not silently move edits to a window edge.
-    const dragMiddle = async () => {
-      await drag(.5);
-      await page.waitForFunction(() => {
-        const line = +document.getElementById('editor').dataset.firstLine;
-        return line > 47500 && line < 51500;
-      });
-    };
     await page.keyboard.press(command + '+Home');
     await seen('First marker');
     await dragMiddle();
