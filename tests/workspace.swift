@@ -14,6 +14,7 @@ let clean = directory.appendingPathComponent("更新 100%.md")
 let conflict = directory.appendingPathComponent("conflict.md")
 let missing = directory.appendingPathComponent("missing.md")
 let large = directory.appendingPathComponent("long.md")
+let inactive = directory.appendingPathComponent("background.md")
 let extra = directory.appendingPathComponent("extra.md")
 let draft = "未命名草稿 🍵\nSecond line"
 let autosaved = "Preserve even without Quit 📝"
@@ -48,7 +49,7 @@ func editor(_ doc: DocumentWindow, layout: String, paged: Bool = false) {
         var ready: Bool?
         doc.web.callAsyncJavaScript("""
             const editor = document.querySelector('#editor:not([aria-busy])');
-            return document.getElementById('workspace').dataset.layout === layout &&
+            return !document.getElementById('app').inert && document.getElementById('workspace').dataset.layout === layout &&
                 !!editor?.querySelector('.monaco-editor textarea') &&
                 (!paged || (editor.dataset.source === 'disk' && +editor.dataset.modelUnits <= 131072));
             """, arguments:["layout":layout,"paged":paged], in:nil, in:.page) { result in
@@ -72,11 +73,11 @@ func queuePaste(_ doc: DocumentWindow, _ text: String) {
         if case .failure(let error) = result { fail(error.localizedDescription) }
     }
 }
-func persist() {
+func persist(expectSuccess: Bool = true) {
     var decision: Bool?
     owner.prepareToQuit { decision = $0 }
     wait("quit checkpoint") { decision != nil }
-    guard decision == true else { fail("quit cancelled") }
+    guard decision == expectSuccess else { fail("unexpected quit decision") }
 }
 func encoded(_ text: String) -> Data {
     Data([0xfe,0xff]) + text.replacingOccurrences(of:"\n", with:"\r\n").data(using:.utf16BigEndian)!
@@ -88,6 +89,7 @@ case "create":
     try Data("Disk".utf8).write(to:conflict)
     try Data("Missing file".utf8).write(to:missing)
     try encoded(original).write(to:large)
+    try Data("Base".utf8).write(to:inactive)
     try Data("Extra".utf8).write(to:extra)
     owner.startWorkspace(in:workspace, opening:[clean, conflict])
     wait("launch files") { owner.windows.count == 2 }
@@ -113,8 +115,15 @@ case "create":
     document.group.transfer(document, all:false, to:DocumentGroup())
     untitled.window.setFrame(firstFrame, display:false)
     document.window.setFrame(secondFrame, display:false)
+    owner.open(inactive)
+    let background = file(inactive)
+    shown(background)
+    background.send(["type":"layout", "layout":"editor"])
+    editor(background, layout:"editor")
+    queuePaste(background, "New ")
+    wait("background edit") { background.isEdited && background.text == "New Base" }
     owner.open(nil)
-    precondition(document.group.tabs.count == 2 && document.group.tabs.last!.url == nil)
+    precondition(document.group.tabs.count == 3 && document.group.tabs.last!.url == nil)
     document.show()
     document.send(["type":"layout", "layout":"editor"])
     editor(document, layout:"editor")
@@ -131,11 +140,11 @@ case "restore":
     try Data("New external version".utf8).write(to:conflict, options:.atomic)
     try FileManager.default.removeItem(at:missing)
     owner.startWorkspace(in:workspace)
-    wait("six restored tabs") { owner.windows.count == 6 }
+    wait("seven restored tabs") { owner.windows.count == 7 }
     let first = file(clean).group
     let second = file(large).group
     precondition(first !== second && first.tabs.map(\.url) == [clean, conflict, missing, nil])
-    precondition(second.tabs.map(\.url) == [large, nil])
+    precondition(second.tabs.map(\.url) == [large, inactive, nil])
     let untitled = first.tabs.last!
     let document = file(large)
     precondition(first.selected === untitled && second.selected === document)
@@ -146,7 +155,7 @@ case "restore":
         precondition(first.window.frame.size == firstFrame.size && second.window.frame.size == secondFrame.size)
     }
     precondition(untitled.isEdited && untitled.text == draft)
-    precondition(!file(clean).ready && !file(conflict).ready && !file(missing).ready && !second.tabs[1].ready)
+    precondition(!file(clean).ready && !file(conflict).ready && !file(missing).ready && !second.tabs[2].ready)
     guard document.isEdited, let source = document.source,
           source.length == prefix.utf16.count + original.utf16.count,
           try source.read(start:prefix.utf16.count, length:original.utf16.count) == original
@@ -154,10 +163,19 @@ case "restore":
     document.requestSave()
     wait("UTF-16 save") { !document.isEdited }
     guard try Data(contentsOf:large) == encoded(prefix + original) else { fail("BOM, line endings or edit lost") }
-    second.closeTab(second.tabs[1])
-    wait("inactive tab close") { second.tabs.count == 1 }
+    second.closeTab(second.tabs[2])
+    wait("inactive tab close") { second.tabs.count == 2 }
+    let background = file(inactive)
+    precondition(!background.ready && background.isEdited && background.pendingRestore != nil)
+    let save = Timer(timeInterval:0.1, repeats:false) { _ in
+        if background.pendingRestore != nil { fail("prompted to save a draft before loading it") }
+        NSApp.stopModal(withCode:.alertFirstButtonReturn)
+    }
+    RunLoop.main.add(save, forMode:.modalPanel)
     second.window.performClose(nil)
     wait("non-final window close") { owner.windows.count == 4 }
+    guard !save.isValid, try Data(contentsOf:inactive) == Data("New Base".utf8)
+    else { fail("non-final window close lost a background edit") }
     let updated = file(clean)
     updated.show()
     shown(updated)
@@ -251,6 +269,75 @@ case "empty":
     shown(doc)
     precondition(doc.url == nil && !doc.isEdited && doc.text.isEmpty)
     print("PASS explicitly closed last tab stayed closed")
+
+case "failure":
+    // A regular file blocks creation of the draft directory. The editor
+    // must remain usable after a failed quit, without removing the blocker.
+    let folder = directory.appendingPathComponent("Retry", isDirectory:true)
+    try FileManager.default.createDirectory(at:folder, withIntermediateDirectories:true)
+    let blocker = folder.appendingPathComponent("workspace-v1.documents")
+    let marker = Data("not a directory".utf8)
+    try marker.write(to:blocker)
+    owner.startWorkspace(in:folder)
+    wait("first launch") { owner.windows.count == 1 }
+    let doc = owner.windows[0]
+    shown(doc)
+    doc.send(["type":"layout", "layout":"vertical"])
+    editor(doc, layout:"vertical")
+    queuePaste(doc, "Keep")
+    persist(expectSuccess:false)
+    guard try Data(contentsOf:blocker) == marker, doc.isEdited, doc.text == "Keep" else { fail("failed quit lost data") }
+    editor(doc, layout:"vertical")
+    queuePaste(doc, " typing")
+    wait("typing after failed quit") { doc.text == "Keep typing" }
+    try FileManager.default.removeItem(at:blocker)
+    doc.window.performClose(nil)
+    wait("retry after storage recovers") { owner.windows.isEmpty }
+    precondition(owner.applicationShouldHandleReopen(app, hasVisibleWindows:false))
+    wait("Dock reopen") { owner.windows.count == 1 }
+    let restored = owner.windows[0]
+    editor(restored, layout:"vertical")
+    precondition(restored.isEdited && restored.text == "Keep typing")
+    restored.window.performClose(nil)
+    wait("second window close") { owner.windows.isEmpty }
+    owner.application(app, open:[extra])
+    wait("open file while suspended") { owner.windows.count == 2 }
+    let opened = file(extra)
+    shown(opened)
+    precondition(opened.group.tabs.map(\.url) == [nil, extra] && opened.group.selected === opened)
+    print("PASS failed quit, continued editing, retry, Dock reopen and external file open while suspended")
+
+case "discard":
+    // A blocked support directory can never be written. After a failed
+    // quit, discarding the only draft explicitly should still allow exit.
+    let blocked = directory.appendingPathComponent("Blocked")
+    let marker = Data("blocked".utf8)
+    try marker.write(to:blocked)
+    owner.startWorkspace(in:blocked)
+    let doc = owner.windows[0]
+    shown(doc)
+    doc.send(["type":"layout","layout":"editor"])
+    editor(doc, layout:"editor")
+    queuePaste(doc, "Discard only if requested")
+    persist(expectSuccess:false)
+    precondition(doc.isEdited && doc.text == "Discard only if requested")
+    let discard = Timer(timeInterval:0.1, repeats:false) { _ in NSApp.stopModal(withCode:.alertThirdButtonReturn) }
+    RunLoop.main.add(discard, forMode:.modalPanel)
+    doc.group.closeTab(doc)
+    wait("explicit discard") { owner.windows.isEmpty }
+    persist()
+    guard !discard.isValid, try Data(contentsOf:blocked) == marker else { fail("discard bypassed confirmation or damaged the profile") }
+    print("PASS quit after explicit discard with permanently unavailable storage")
+
+case "opening":
+    let folder = directory.appendingPathComponent("Pending", isDirectory:true)
+    owner.startWorkspace(in:folder, opening:[large])
+    persist() // The large-file open is still queued when Quit arrives.
+    let manifest = folder.appendingPathComponent("workspace-v1.json")
+    guard owner.windows.count == 1, file(large).source != nil,
+          try String(contentsOf:manifest, encoding:.utf8).contains(large.lastPathComponent)
+    else { fail("quit skipped a pending open") }
+    print("PASS quit during asynchronous file open")
 
 default: fail("unknown phase")
 }
