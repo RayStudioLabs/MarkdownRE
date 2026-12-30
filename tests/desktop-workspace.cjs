@@ -159,6 +159,15 @@ async function waitFor(read, condition) {
     const primary = combined.find(w=>w.activeFile===d);
     assert.deepEqual(primary.tabs.map(t=>t.file),[a,b,undefined,d]);
     const other = combined.find(w=>w.activeFile===c);
+    // A later launch may use a different working directory. A relative
+    // argument should focus the already restored draft in that directory.
+    await app.evaluate(({app}, {cwd,name})=>{
+      const args = app.isPackaged ? [process.execPath] : [process.execPath,app.getAppPath()];
+      app.emit('second-instance', {}, [...args,name], cwd);
+    },{cwd:dir,name:path.basename(a)});
+    const focused = await waitFor(windows,ws=>ws.some(w=>w.activeFile===a && ready(w)));
+    assert.equal(focused.flatMap(w=>w.tabs).length,5);
+    assert.ok(focused.flatMap(w=>w.tabs).find(t=>t.file===a).dirty);
     await discard();
     // A separate window close and an explicit tab close must not be resurrected.
     await app.evaluate(({BaseWindow},id)=>BaseWindow.getAllWindows().find(w=>w.id===id).close(), other.id);

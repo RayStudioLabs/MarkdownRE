@@ -40,9 +40,9 @@ if(!app.requestSingleInstanceLock()) {app.quit();} else {
     dialog.showErrorBox(t('startupFailed'),localizedError(error));
     finishQuit();
   });
-  app.on('second-instance',async (_event,args)=>{
+  app.on('second-instance',async (_event,args,cwd)=>{
     await startup;
-    const files=documentArgs(args);
+    const files=documentArgs(args,cwd);
     if(files.length)for(const file of files)await openDocument(file);
     else tabs.last()?.focus();
   });
@@ -149,7 +149,11 @@ app.on('before-quit', event => {
   })();
 });
 app.on('window-all-closed',()=>{if (!quitting && !leaving) app.quit();});
-function documentArgs(args) {return args.slice(app.isPackaged?1:2).filter(arg=>!arg.startsWith('-')&&/\.(md|markdown|mdown|txt)$/i.test(arg)).map(file=>file.startsWith('file:')?fileURLToPath(file):path.resolve(file));}
+function documentArgs(args, cwd = process.cwd()) {
+  return args.slice(app.isPackaged ? 1 : 2)
+    .filter(arg => !arg.startsWith('-') && /\.(md|markdown|mdown|txt)$/i.test(arg))
+    .map(file => file.startsWith('file:') ? fileURLToPath(file) : path.resolve(cwd, file));
+}
 function send(doc,message){if(doc.view&&!doc.win.isDestroyed()&&!doc.view.webContents.isDestroyed())doc.view.webContents.send('native-message',message);}
 function updateTitle(doc){doc.lastDirty = doc.dirty; tabs.refresh(doc.win);}
 function closeSource(source) {
