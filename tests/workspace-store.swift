@@ -65,6 +65,15 @@ try Data([0xff, 0xfe, 0x01]).write(to:original)
 try check(small(store.restore(tabs[1])) == sourceText)
 try Data(newText.utf8).write(to:original)
 
+// A named draft can be temporarily unreadable even when its stamp and
+// the original are available. Do not replace the draft with the original.
+try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath:urls[0].path)
+if !fm.isReadableFile(atPath:urls[0].path) {
+    reject { _ = try store.restore(tabs[0]) }
+}
+try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath:urls[0].path)
+try check(small(store.restore(tabs[0])) == draftText)
+
 // Same-length corruption must not be silently accepted, or deleted.
 var bad = try Data(contentsOf:urls[0])
 bad[bad.count-2] ^= 1

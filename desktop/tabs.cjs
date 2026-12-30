@@ -2,7 +2,7 @@ const {BaseWindow, screen} = require('electron');
 const path = require('node:path');
 
 // Once shown, a document keeps its own renderer. Moving a tab only reparents it.
-function createTabManager({send, name, confirmClose, dispose, updateChecks, mount, changed, quit}) {
+function createTabManager({send, name, confirmClose, dispose, updateChecks, mount, changed, quit, isQuitting}) {
   const recent = [];
   let drag;
 
@@ -70,6 +70,7 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks, moun
 
   function focus(doc) {
     const {win} = doc;
+    const wasFocused = win.isFocused();
     activate(doc);
     if (recent[0] !== win) {
       remember(win);
@@ -82,6 +83,10 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks, moun
       // A menu click toggles the checkbox before native focus is delivered.
       updateChecks(win);
     }
+    // On X11, requesting renderer focus can also activate its parent.
+    // Do this only for an explicit activation, never in reply to FocusIn.
+    if (process.platform === 'linux' && !wasFocused && win.displayed === doc)
+      doc.view.webContents.focus();
   }
 
   function detachView(win) {
@@ -169,14 +174,20 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks, moun
     });
     win.tabs = [];
     remember(win);
+    // Focus and geometry notifications can continue throughout shutdown.
+    // Preserve the user's last selection while the editors are frozen.
+    const geometryChanged = () => { if (win.active && !isQuitting()) changed(); };
     win.on('focus', () => {
-      remember(win);
+      if (isQuitting()) return;
+      if (recent[0] !== win) {
+        remember(win);
+        if (win.active) changed();
+      }
       updateChecks(win);
-      (win.displayed?.view || win.startView)?.webContents.focus();
-      if (win.active) changed();
+      if (process.platform !== 'linux') (win.displayed?.view || win.startView)?.webContents.focus();
     });
-    win.on('resize', () => { resize(win); if (win.active) changed(); });
-    win.on('move', () => { if (win.active) changed(); });
+    win.on('resize', () => { resize(win); geometryChanged(); });
+    win.on('move', geometryChanged);
     win.on('close', event => {
       event.preventDefault();
       if (win.closing) return;

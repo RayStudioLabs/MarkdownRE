@@ -27,7 +27,7 @@ with TemporaryDirectory(prefix='markdownre-workspace-') as directory:
          work / 'main.swift', '-o', binary, '-framework', 'AppKit', '-framework', 'WebKit',
          '-framework', 'Network', '-framework', 'UniformTypeIdentifiers'], check=True)
     for phase in ['create', 'restore', 'incoming', 'reopen', 'interrupt', 'close-tab',
-                  'empty', 'failure', 'discard', 'opening']:
+                  'empty', 'failure', 'discard', 'opening', 'unavailable']:
         if phase == 'restore':
             # Simulate replacing the application while retaining its support directory.
             binary = binary.rename(work / 'WorkspaceTestsUpdated')

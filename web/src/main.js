@@ -32,6 +32,10 @@ if (window.desktopBridge && new URLSearchParams(location.search).has('start')) {
   $('#start-new').onclick = () => bridge('newDocument');
 }
 $('#dismiss-notice').onclick = () => { $('#workspace-notice').hidden = true; };
+$('#retry-workspace').onclick = () => {
+  $('#retry-workspace').disabled = true;
+  bridge('retryWorkspace');
+};
 function workspaceNotice({key, detail, clear}) {
   const notice = $('#workspace-notice');
   if (clear && $('#workspace-message').dataset.i18nText !== clear) return;
@@ -498,6 +502,16 @@ $('#preview').addEventListener('click',event=>{const link=event.target.closest('
 // must never unlock a newer one.
 let editingPause;
 window.receiveNative = (message) => {
+  if (message.type === 'workspaceUnavailable') {
+    $('#app').classList.add('unavailable');
+    $('#workspace-unavailable').hidden = false;
+    $('#retry-workspace').disabled = false;
+    bridge('displayReady');
+    return;
+  }
+  // No editor commands may operate on an unloaded recovery copy.
+  if (!$('#workspace-unavailable').hidden &&
+      ['layout','edit','find','requestContent','requestResync','pasteSource'].includes(message.type)) return;
   if (message.type === 'pauseEditing' && !$('#app').inert) {
     editingPause = {token:message.token, focus:document.activeElement};
     $('#app').inert = true;
@@ -521,6 +535,8 @@ window.receiveNative = (message) => {
   if(message.type==='workspaceNotice') workspaceNotice(message);
   if(message.type==='find') find.open();
   if(message.type==='document') {
+    $('#app').classList.remove('unavailable');
+    $('#workspace-unavailable').hidden = true;
     reloadButton.disabled = !message.hasFile;
     find.close(false);
     find.contentChanged();

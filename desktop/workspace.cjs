@@ -172,8 +172,12 @@ class WorkspaceStore {
           if (current === null || !dirty) warning = 'workspaceRecovered';
           else if (current !== format.hash) warning = 'workspaceConflict';
         }
-      } catch {
+      } catch (error) {
         // Do not delete a damaged draft when a readable original is available.
+        // If the volume has just gone away, keep this tab and its reference
+        // so a later Retry can still recover edits to a named file.
+        if (error.code) throw error;
+        await regularFile(await this.#bodyPath(body.name));
         this.#preserve.add(body.name);
         warning = 'workspaceDraftFailed';
         data = await fromFile();

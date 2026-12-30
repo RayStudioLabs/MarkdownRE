@@ -269,11 +269,16 @@ final class WorkspaceStore {
         committed = next
     }
 
+    // A failed read may be temporary. Only use the on-disk original in
+    // place of a named draft when we have verified actual corruption.
+    private struct DamagedBody: Error {}
+
     private func verifyBody(_ body: WorkspaceBody) throws -> DocumentRevision {
         let url = bodyURL(body.id)
-        guard isDirectory(directory), let original = stamp(url), original.size == body.stamp.size else {
+        guard isDirectory(directory), let original = stamp(url) else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        guard original.size == body.stamp.size else { throw DamagedBody() }
         let input = try FileHandle(forReadingFrom: url)
         defer { try? input.close() }
         var hash = SHA256()
@@ -282,9 +287,8 @@ final class WorkspaceStore {
             hash.update(data: bytes)
             return true
         }) {}
-        guard Data(hash.finalize()) == body.checksum, stamp(url) == original else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
+        guard stamp(url) == original else { throw CocoaError(.fileReadUnknown) }
+        guard Data(hash.finalize()) == body.checksum else { throw DamagedBody() }
         return original
     }
 
@@ -311,15 +315,17 @@ final class WorkspaceStore {
                 return RestoredDocument(source: source, recovered: false, notice: nil)
             }
         }
-        if let body = tab.body, let draft = try? readBody(body) {
-            let current = tab.url.flatMap(DocumentRevision.init)
-            let message = tab.path != nil && current == nil ? "workspaceRecovered" :
-                (current != tab.revision ? "workspaceConflict" : (!tab.modified ? "workspaceRecovered" : nil))
-            return RestoredDocument(source: draft, recovered: true, notice: message)
+        guard let body = tab.body else { throw CocoaError(.fileReadCorruptFile) }
+        let draft: DocumentSource
+        do {
+            draft = try readBody(body)
+        } catch is DamagedBody {
+            guard tab.modified, let file = tab.url else { throw CocoaError(.fileReadCorruptFile) }
+            return RestoredDocument(source: try disk(file), recovered: false, notice: "workspaceDraftFailed")
         }
-        if tab.modified, let file = tab.url, let source = try? disk(file) {
-            return RestoredDocument(source: source, recovered: false, notice: "workspaceDraftFailed")
-        }
-        throw CocoaError(.fileReadCorruptFile)
+        let current = tab.url.flatMap(DocumentRevision.init)
+        let message = tab.path != nil && current == nil ? "workspaceRecovered" :
+            (current != tab.revision ? "workspaceConflict" : (!tab.modified ? "workspaceRecovered" : nil))
+        return RestoredDocument(source: draft, recovered: true, notice: message)
     }
 }

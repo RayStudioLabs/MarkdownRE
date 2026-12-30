@@ -259,6 +259,25 @@ case "interrupt":
     editor(pending, layout:"editor")
     precondition(pending.url == nil && pending.isEdited && pending.text == autosaved)
     print("PASS autosave reopened the new draft after process exit without a quit callback")
+    let protected = file(missing)
+    protected.show()
+    shown(protected)
+    func recoveryNoticeVisible() -> Bool {
+        var visible: Bool?
+        protected.web.evaluateJavaScript("!document.getElementById('workspace-notice').hidden") { value, _ in
+            visible = value as? Bool
+        }
+        wait("recovery notice") { visible != nil }
+        return visible == true
+    }
+    precondition(recoveryNoticeVisible())
+    let recreate = Timer(timeInterval:0.1, repeats:false) { _ in NSApp.stopModal(withCode:.alertSecondButtonReturn) }
+    RunLoop.main.add(recreate, forMode:.modalPanel)
+    precondition(protected.save() && !recreate.isValid && !protected.isEdited)
+    guard try Data(contentsOf:missing) == Data("Missing file".utf8), !recoveryNoticeVisible() else {
+        fail("explicit save did not finish the recovery")
+    }
+    print("PASS missing original recreated only on explicit save and recovery notice cleared")
 
 case "close-tab":
     owner.startWorkspace(in:emptyWorkspace, opening:[clean])
@@ -351,6 +370,33 @@ case "opening":
           state.windows[0].tabs.map(\.url) == [nil, extra, large]
     else { fail("quit skipped a pending open or saved the wrong selection") }
     print("PASS ordered launch arguments and quit during asynchronous file open")
+
+case "unavailable":
+    let profile = directory.appendingPathComponent("Temporary failure")
+    let storage = WorkspaceStore(in:profile)
+    _ = try storage.load()
+    let tab = WorkspaceTab(token:UUID(), path:nil, layout:"editor", modified:true, mark:Data(), newline:"\n",
+                           revision:nil, payload:.small(draft))
+    try storage.save(WorkspaceState(windows:[WorkspaceWindow(frame:firstFrame, selected:0, tabs:[tab])]))
+    let body = storage.bodyURL(try storage.load().windows[0].tabs[0].body!.id)
+    let offline = directory.appendingPathComponent("Temporarily missing")
+    try FileManager.default.moveItem(at:body, to:offline)
+    owner.startWorkspace(in:profile)
+    let doc = owner.windows[0]
+    shown(doc)
+    precondition(doc.restoreFailed && doc.pendingRestore != nil && doc.isEdited)
+    let cancel = Timer(timeInterval:0.1, repeats:false) { _ in NSApp.stopModal(withCode:.alertFirstButtonReturn) }
+    RunLoop.main.add(cancel, forMode:.modalPanel)
+    doc.group.closeTab(doc)
+    wait("cancel closing unavailable draft") { !cancel.isValid && owner.windows.count == 1 }
+    persist(expectSuccess:false)
+    try FileManager.default.moveItem(at:offline, to:body)
+    doc.web.evaluateJavaScript("document.getElementById('retry-workspace').click()")
+    wait("retry unavailable draft") { doc.pendingRestore == nil }
+    editor(doc, layout:"editor")
+    precondition(doc.text == draft && doc.isEdited)
+    persist()
+    print("PASS unavailable draft kept its tab through failed quit, Cancel and Retry")
 
 default: fail("unknown phase")
 }

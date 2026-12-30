@@ -278,8 +278,19 @@ button { color: inherit; cursor: pointer; }
 }
 #workspace-notice > div { overflow-wrap: anywhere; overflow-y: auto; max-height: 6em; }
 #workspace-detail { white-space: pre-line; color: var(--muted); }
+#app.unavailable > :not(#tab-bar, #workspace-unavailable) { display: none !important; }
+#workspace-unavailable:not([hidden]) {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 14px;
+  padding: 24px;
+  text-align: center;
+}
 #paste-error:not([hidden]) { padding: 7px 12px; background: var(--surface); color: var(--syntax-red); }
 #paste-progress:not([hidden]), #source-limit:not([hidden]) { padding: 7px 12px; background: var(--surface); color: var(--foreground); }
 #source-failure:not([hidden]) { display: flex; align-items: center; gap: 12px; padding: 7px 12px; background: var(--surface); color: var(--syntax-red); }
-#source-retry { color: var(--foreground); border: 1px solid var(--border); padding: 3px 10px; background: var(--background); border-radius: 4px; }
+#source-retry, #retry-workspace { color: var(--foreground); border: 1px solid var(--border); padding: 3px 10px; background: var(--background); border-radius: 4px; }
 #editor[aria-busy=true] { cursor: progress; }

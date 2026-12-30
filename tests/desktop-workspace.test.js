@@ -164,6 +164,27 @@ test('failed manifest publication rolls back new recovery files and keeps the la
   assert.notDeepEqual(await bodies(),files);
 });
 
+test('an offline named draft can be retried without opening the original in its place', async t => {
+  const {dir,file,store,session,deferred,recovery} = await fixture(t);
+  await fs.writeFile(file,'original');
+  const doc = session(await openDocumentFile(file),file);
+  await doc.changed({text:'unsaved'});
+  await store.save([group(doc)]);
+  const next = new WorkspaceStore(dir);
+  const [saved] = await next.read();
+  const restored = deferred(saved.tabs[0]);
+  const copy = recovery(saved.tabs[0]);
+  await fs.rename(copy,copy+'.offline');
+  await assert.rejects(next.restore(restored), {code:'ENOENT'});
+  assert.equal(restored.deferred,saved.tabs[0]);
+  assert.equal(restored.text,undefined);
+  await fs.rename(copy+'.offline',copy);
+  await next.restore(restored);
+  assert.equal(restored.text,'unsaved');
+  assert.ok(restored.dirty);
+  assert.equal(await fs.readFile(file,'utf8'),'original');
+});
+
 test('damaged and substituted recovery files are neither opened nor removed as owned copies',async t => {
   const {dir,file,store,session,manifest,deferred,recovery} = await fixture(t);
   await fs.writeFile(file,'original');

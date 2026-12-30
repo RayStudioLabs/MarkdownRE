@@ -112,6 +112,12 @@ async function waitFor(read, condition) {
     await draft.waitForFunction(()=>!!window.releaseReply);
     assert.ok(await page.evaluate(()=>document.getElementById('app').inert));
     assert.ok(await draft.evaluate(()=>document.getElementById('app').inert));
+    // A desktop environment can send late activation and geometry events
+    // during quit. They must not change the saved front window.
+    await app.evaluate(({BaseWindow})=>{
+      const other = BaseWindow.getAllWindows().find(w=>w.tabs?.length===1);
+      for (const event of ['move','resize','focus']) other.emit(event);
+    });
     await draft.evaluate(()=>window.releaseReply());
     await exiting;
     app = null;
@@ -193,6 +199,15 @@ async function waitFor(read, condition) {
     }),hidden.id);
     assert.equal(cancelled,incoming);
     await waitFor(windows,ws=>ws.flatMap(w=>w.tabs).some(t=>t.id===hidden.id && t.dirty));
+    await select(hidden.id);
+    const recovered = await pageFor(hidden.id);
+    await recovered.waitForSelector('#workspace-message[data-i18n-text="workspaceRecovered"]');
+    await app.evaluate(({Menu,dialog})=>{
+      dialog.showMessageBox=async()=>({response:1}); // Confirm restoring the missing file.
+      Menu.getApplicationMenu().getMenuItemById('file').submenu.items.find(item=>item.accelerator==='CmdOrCtrl+S').click();
+    });
+    await recovered.waitForSelector('#workspace-notice',{state:'hidden'});
+    assert.equal(await fs.readFile(incoming,'utf8'),'一条很长的记录\n'.repeat(100000));
     await discard();
     await menu('close-window-',hidden.id);
     await waitFor(windows,ws=>ws.flatMap(w=>w.tabs).length===5);
@@ -244,6 +259,19 @@ async function waitFor(read, condition) {
     assert.equal(lastWindow.activeFile,d);
     const lastPage = await pageFor(lastWindow.active);
     await lastPage.waitForFunction(()=>document.querySelector('.view-lines')?.innerText.replaceAll('\u00a0',' ').includes('recovery resumed'));
+    const lazy = lastWindow.tabs[1];
+    assert.ok(lazy.deferred && lazy.dirty);
+    await fs.rename(bodies,bodies+'.offline');
+    await menu('window-',lazy.id);
+    await waitFor(windows,ws=>ws[0].displayed===lazy.id && ws[0].tabs.length===3);
+    const blocked = await pageFor(lazy.id);
+    await blocked.waitForSelector('#retry-workspace');
+    assert.equal(await blocked.locator('#toolbar').isVisible(),false);
+    await fs.rename(bodies+'.offline',bodies);
+    await blocked.click('#retry-workspace');
+    await waitFor(windows,ws=>ready(ws[0]) && ws[0].tabs[1].dirty && ws[0].tabs[1].length===large.length);
+    await blocked.waitForSelector('#editor[data-source=disk] .monaco-editor');
+    await select(lastWindow.active);
     await discard();
     for (const tab of lastWindow.tabs.slice(0,-1)) {
       await menu('close-window-',tab.id);

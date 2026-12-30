@@ -477,7 +477,7 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
             displayed = doc
             doc.container.isHidden = false
         }
-        window.makeFirstResponder(doc.pendingRestore == nil ? doc.web : nil)
+        window.makeFirstResponder(doc.pendingRestore == nil || doc.restoreFailed ? doc.web : nil)
     }
 
     fileprivate func displayReadyTab() {
@@ -773,6 +773,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private(set) var layout = "preview"
     private(set) var pendingRestore: WorkspaceTab?
     private var restoring = false
+    private(set) var restoreFailed = false
     private var recovered = false
     private var contentToken = UUID()
     private var background = false
@@ -793,6 +794,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private var sourceHistory = false
     private var editorActive = false
     private var commandPending = false
+    private var closingToken: String?
     private var changedAfterCheckpoint = false
     private var checkpoint: (token: String, timer: Timer, reply: (Bool) -> Void)?
     private var reloading = false
@@ -809,7 +811,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         }
     }
     var savedText: String { (try? source?.savedText()) ?? buffer.savedText }
-    var isEdited: Bool { pendingRestore?.modified ?? (recovered || rejectedEdit != nil || (source?.isEdited ?? buffer.isEdited)) }
+    var isEdited: Bool { restoreFailed || (pendingRestore?.modified ?? (recovered || rejectedEdit != nil || (source?.isEdited ?? buffer.isEdited))) }
     private var format = DocumentDecoder(header: Data())
     private var revision: DocumentRevision?
     var ready = false
@@ -882,13 +884,13 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         }
     }
     fileprivate func loadIfNeeded() {
-        guard let tab = pendingRestore, !restoring, let owner = group.owner else { return }
+        guard let tab = pendingRestore, !restoring, !restoreFailed, let owner = group.owner else { return }
         restoring = true
         owner.restoreTab(self, from: tab)
     }
 
     fileprivate var needsRestoreForClose: Bool {
-        guard let tab = pendingRestore else { return false }
+        guard let tab = pendingRestore, !restoreFailed else { return false }
         if tab.modified || restoring { return true }
         // A formerly clean tab can now hold the only readable copy.
         guard tab.body != nil, let url = tab.url else { return false }
@@ -896,9 +898,19 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
 
     fileprivate func whenLoaded(_ action: @escaping () -> Void) {
+        if restoreFailed { return }
         if pendingRestore == nil { action(); return }
         onLoad.append(action)
         loadIfNeeded()
+    }
+
+    fileprivate func showUnavailable() {
+        restoring = false
+        restoreFailed = true
+        onLoad.removeAll()
+        if !started { startWeb() }
+        else if ready { send(["type":"workspaceUnavailable"]) }
+        group.refresh()
     }
 
     fileprivate func finishRestore(_ loaded: RestoredDocument, from tab: WorkspaceTab) throws {
@@ -911,8 +923,11 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             contentToken = UUID()
         }
         pendingRestore = nil
+        restoring = false
+        restoreFailed = false
         if let key = loaded.notice { showNotice(key, detail:name) }
-        startWeb()
+        if !started { startWeb() }
+        else if ready { loadIntoWeb() }
         group.refresh()
         group.owner?.workspaceChanged()
         let callbacks = onLoad
@@ -924,13 +939,18 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         notice = (key, detail)
         if ready {
             send(["type":"workspaceNotice", "key":key, "detail":detail])
-            notice = nil
         }
     }
 
-    fileprivate func clearSaveNotice() {
-        if notice?.0 == "workspaceSaveFailed" { notice = nil }
-        if ready { send(["type":"workspaceNotice", "clear":"workspaceSaveFailed"]) }
+    fileprivate func clearNotice(_ key: String) {
+        guard notice?.0 == key else { return }
+        notice = nil
+        if ready { send(["type":"workspaceNotice", "clear":key]) }
+    }
+
+    private func clearRecoveryNotice() {
+        clearNotice("workspaceRecovered")
+        clearNotice("workspaceConflict")
     }
 
     private func contentChanged() {
@@ -951,6 +971,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
 
     private func setDocument(_ input: DocumentSource) {
+        clearRecoveryNotice()
         recovered = false
         rejectedEdit = nil
         copyRequest = nil
@@ -1098,6 +1119,10 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         send(settings) { [weak self] success in
             guard let self = self else { return }
             guard success else { self.reveal(); self.showError(tr("settingsFailed")); return }
+            if self.restoreFailed {
+                self.send(["type":"workspaceUnavailable"])
+                return
+            }
             var document: [String: Any] = ["type":"document","hasFile":self.url != nil,"base":self.server.origin + "doc/\(self.id)/"]
             document["layout"] = self.layout
             if let source = self.source { document["source"] = source.metadata }
@@ -1107,6 +1132,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
                 guard let self = self else { return }
                 if !success { self.reveal(); self.showError(tr("documentFailed")) }
             }
+            if let token = self.closingToken { self.send(["type":"pauseEditing","token":token]) }
         }
     }
     private func readSource(_ message: [String: Any]) {
@@ -1247,11 +1273,15 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         guard message.frameInfo.isMainFrame, let data = message.body as? [String:Any], let type = data["type"] as? String else { return }
         // A delayed mutation (e.g. a cut awaiting the clipboard) can arrive
         // while a different tab is still confirming its edits. Cancel closing.
-        if commandPending, checkpoint == nil, type == "editSource" || type == "changed" || type == "editorActive" {
+        if commandPending, checkpoint == nil, type == "editSource" || type == "changed" || type == "stageSource" {
             changedAfterCheckpoint = true
         }
         switch type {
         case "ready": ready = true; loadIntoWeb(); if group.selected === self { group.refresh() }
+        case "retryWorkspace":
+            guard restoreFailed, !restoring, let tab = pendingRestore, let owner = group.owner else { return }
+            restoring = true
+            owner.restoreTab(self, from:tab)
         case "tab":
             guard group.displayed === self, let id = data["id"] as? String,
                   let doc = group.tabs.first(where: { $0.tabID == id }) else { return }
@@ -1345,6 +1375,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         exporter.begin()
     }
     func choosePDFExport() {
+        guard pendingRestore == nil else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = (url?.deletingPathExtension().lastPathComponent ?? tr("untitled")) + ".pdf"
         panel.allowedContentTypes = [.pdf]
@@ -1362,23 +1393,24 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
                                        persist: ((@escaping (Bool) -> Void) -> Void)? = nil,
                                        perform: @escaping () -> Bool) -> Bool? {
         guard !documents.contains(where: { $0.commandPending }) else { return false }
+        let token = UUID().uuidString
         documents.forEach {
             $0.commandPending = true
             $0.changedAfterCheckpoint = false
+            if closing { $0.closingToken = token }
         }
         // A visible toolbar can already be entering edit mode while its
         // first editorActive message is still queued in WebKit.
         let editors = documents.filter {
-            $0.ready && ($0.editorActive || (persist != nil && $0.group.displayed === $0 && $0.hasFrame))
+            $0.ready && $0.pendingRestore == nil && ($0.editorActive || (persist != nil && $0.group.displayed === $0 && $0.hasFrame))
         }
-        let token = UUID().uuidString
         // Keep the editor frozen through the durable write, including a
         // streamed draft that outlives the renderer's content reply.
         func release(_ ok: Bool) {
-            documents.forEach { $0.commandPending = false }
+            documents.forEach { $0.commandPending = false; $0.closingToken = nil }
             deferred(ok)
             if closing {
-                for doc in editors where doc.ready {
+                for doc in documents where doc.ready {
                     doc.send(["type":"resumeEditing", "token":token])
                 }
             }
@@ -1386,7 +1418,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
         guard !editors.isEmpty else {
             let approved = perform()
             if approved, let persist { persist(release); return nil }
-            documents.forEach { $0.commandPending = false }
+            documents.forEach { $0.commandPending = false; $0.closingToken = nil }
             return approved
         }
         var waiting = Set(editors.map(\.id))
@@ -1483,6 +1515,7 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             let pathChanged = url != file
             url = file; revision = DocumentRevision(file)
             recovered = false
+            clearRecoveryNotice()
             group.owner?.workspaceChanged()
             server.setFolder(file.deletingLastPathComponent(),for:id); updateTitle()
             if pathChanged { send(["type":"documentBase", "base":server.origin + "doc/\(id)/"]) }
@@ -1493,6 +1526,15 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
     func confirmClose() -> Bool {
         guard isEdited else { return true }
+        if restoreFailed {
+            guard !restoring else { return false }
+            let alert = NSAlert()
+            alert.messageText = tr("workspaceDraftFailed")
+            alert.informativeText = name
+            alert.addButton(withTitle:tr("cancel"))
+            alert.addButton(withTitle:tr("discard"))
+            return alert.runModal() == .alertSecondButtonReturn && restoreFailed && !restoring
+        }
         if rejectedEdit != nil {
             let alert = NSAlert()
             alert.messageText = tr("editorUnresponsive")
@@ -2026,7 +2068,10 @@ extension AppDelegate {
                     }
                     try doc.finishRestore(restored, from:tab)
                 } catch {
-                    self.writer.async { store.preserve(tab.token) }
+                    if tab.body != nil {
+                        doc.showUnavailable()
+                        return
+                    }
                     let group = doc.group
                     group.removeUnavailable(doc)
                     if self.windows.isEmpty && self.pendingFiles.isEmpty { self.open(nil) }
@@ -2083,7 +2128,7 @@ extension AppDelegate {
             RunLoop.main.perform(inModes:[.default, .modalPanel]) {
                 switch result {
                 case .success:
-                    if self.reportedSaveError { self.windows.forEach { $0.clearSaveNotice() } }
+                    if self.reportedSaveError { self.windows.forEach { $0.clearNotice("workspaceSaveFailed") } }
                     self.reportedSaveError = false
                     completion(true)
                 case .failure(let error):

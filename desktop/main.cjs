@@ -21,7 +21,8 @@ let nextDocument = 0;
 let startPage;
 const tabs=require('./tabs.cjs').createTabManager({
   send, name:doc=>doc.file?path.basename(doc.file):`${t('untitled')}.md`,
-  confirmClose, updateChecks:updateWindowChecks, mount, changed:workspaceChanged, quit:()=>app.quit(),
+  confirmClose, updateChecks:updateWindowChecks, mount, changed:workspaceChanged,
+  quit:()=>app.quit(), isQuitting:()=>quitting,
   dispose(doc) {
     documents.delete(doc.id);
     void doc.settled().then(() => closeSource(doc.source));
@@ -75,6 +76,13 @@ function reportSaveFailure(error) {
     ? t('workspaceDraftFailed') + ' ' + (error.file ? path.basename(error.file) : t('untitled')) + ' (' + error.position + ')'
     : localizedError(error);
   notice('workspaceSaveFailed', detail);
+}
+
+function clearRecoveryNotice(doc) {
+  if (doc.warning === 'workspaceRecovered' || doc.warning === 'workspaceConflict') {
+    send(doc,{type:'workspaceNotice', clear:doc.warning});
+    doc.warning = null;
+  }
 }
 
 // The array is in stacking order. Its last group is the most recently used
@@ -275,6 +283,7 @@ async function chooseOpen(win) {
 // Round-trip even for disk documents. This orders native menu actions after
 // all edits already posted by the renderer without transferring its contents.
 function snapshot(doc) {
+  if (doc.restoreFailed) return Promise.reject(new Error(t('workspaceDraftFailed')));
   if (doc.deferred) return materialize(doc).then(() => snapshot(doc));
   if (!doc.ready) return doc.capture(doc.source ? {sourceId:doc.source.id, version:doc.source.version} : {text:doc.text});
   return new Promise((resolve, reject) => {
@@ -305,6 +314,7 @@ async function exportPDF(doc,file){
   finally{doc.exportingPDF=false;}
 }
 async function choosePDFExport(doc){
+  if (!doc.ready) return;
   const defaultPath=doc.file?path.join(path.dirname(doc.file),path.parse(doc.file).name+'.pdf'):`${t('untitled')}.pdf`;
   const result=await dialog.showSaveDialog(doc.win,{defaultPath,filters:[{name:'PDF',extensions:['pdf']}],properties:['showOverwriteConfirmation']});
   if(!result.canceled&&result.filePath)await exportPDF(doc,result.filePath);
@@ -329,6 +339,7 @@ async function writeDocument(doc, saveAs, task) {
     const renamed = doc.file !== file;
     doc.saved(saved);
     doc.file=file;doc.format.hash=hash;updateTitle(doc);app.addRecentDocument(file);
+    clearRecoveryNotice(doc);
     workspaceChanged();
     if (renamed) makeMenu();
     const state = saved.state || saved.original;
@@ -359,6 +370,7 @@ async function reloadDocument(doc) {
     if (before.revision !== doc.revision) throw new Error(t('changedAgain'));
     closeSource(doc.source);
     doc.replace(next);
+    clearRecoveryNotice(doc);
     workspaceChanged();
     next = null;
     Object.assign(result, doc.content);
@@ -377,6 +389,14 @@ async function confirmClose(doc) {
     // If the original vanished while we were away, its recovery copy is
     // now the only copy and must get the normal Save / Discard prompt.
     if (doc.deferred && !doc.deferred.body && !doc.restoring) return true;
+    if (doc.restoreFailed) {
+      if (doc.restoring) return false;
+      const choice = await dialog.showMessageBox(doc.win, {
+        type:'warning', message:t('workspaceDraftFailed'), detail:doc.file || t('untitled'),
+        buttons:[t('cancel'),t('discard')], defaultId:0, cancelId:0
+      });
+      return choice.response === 1 && doc.restoreFailed && !doc.restoring;
+    }
     while (doc.saving) if (!await doc.saving.done) return false;
     const before = await snapshot(doc);
     updateTitle(doc);
@@ -472,12 +492,20 @@ async function present(doc) {
     await doc.settled();
   } catch {
     if (documents.has(doc.id)) {
+      if (doc.deferred?.body) {
+        doc.restoreFailed = true;
+        send(doc, viewPreferences());
+        send(doc, {type:'workspaceUnavailable'});
+        tabs.refresh(doc.win);
+        return;
+      }
       tabs.forget(doc);
       notice(doc.dirty ? 'workspaceDraftFailed' : 'workspaceSkipped', doc.file);
     }
     return;
   }
   if (!documents.has(doc.id)) return;
+  doc.restoreFailed = false;
   doc.ready = true;
   updateTitle(doc);
   send(doc, viewPreferences());
@@ -506,9 +534,13 @@ async function restoreWorkspace() {
       const doc = docs[selected];
       try { doc.warning = await workspace.restore(doc); }
       catch {
-        warning = doc.dirty ? 'workspaceDraftFailed' : 'workspaceSkipped';
-        docs.splice(selected,1);
-        continue;
+        // An unreadable draft must not disappear on the next checkpoint.
+        // Mount the selected tab to offer a retry without a blank editor.
+        if (!doc.deferred?.body) {
+          warning = 'workspaceSkipped';
+          docs.splice(selected,1);
+          continue;
+        }
       }
       for (const tab of docs) documents.set(tab.id,tab);
       const win = tabs.restore(docs, selected, group.bounds);
@@ -672,6 +704,9 @@ async function start(){
       case 'tab':tabs.handle(doc,message);break;
       case 'displayReady':tabs.displayReady(doc);break;
       case 'ready':void present(doc);break;
+      case 'retryWorkspace':
+        if (doc.restoreFailed && !doc.restoring && !doc.closing) void present(doc);
+        break;
       case 'layout':
         if (layouts.has(message.layout) && message.layout !== doc.layout) {
           doc.layout = message.layout;
