@@ -10,6 +10,7 @@ let directory = URL(fileURLWithPath:CommandLine.arguments[2], isDirectory:true)
 let phase = CommandLine.arguments[3]
 let workspace = directory.appendingPathComponent("Session", isDirectory:true)
 let emptyWorkspace = directory.appendingPathComponent("Explicit", isDirectory:true)
+let retryWorkspace = directory.appendingPathComponent("Retry", isDirectory:true)
 let clean = directory.appendingPathComponent("更新 100%.md")
 let conflict = directory.appendingPathComponent("conflict.md")
 let missing = directory.appendingPathComponent("missing.md")
@@ -273,12 +274,11 @@ case "empty":
 case "failure":
     // A regular file blocks creation of the draft directory. The editor
     // must remain usable after a failed quit, without removing the blocker.
-    let folder = directory.appendingPathComponent("Retry", isDirectory:true)
-    try FileManager.default.createDirectory(at:folder, withIntermediateDirectories:true)
-    let blocker = folder.appendingPathComponent("workspace-v1.documents")
+    try FileManager.default.createDirectory(at:retryWorkspace, withIntermediateDirectories:true)
+    let blocker = retryWorkspace.appendingPathComponent("workspace-v1.documents")
     let marker = Data("not a directory".utf8)
     try marker.write(to:blocker)
-    owner.startWorkspace(in:folder)
+    owner.startWorkspace(in:retryWorkspace)
     wait("first launch") { owner.windows.count == 1 }
     let doc = owner.windows[0]
     shown(doc)
@@ -305,6 +305,8 @@ case "failure":
     let opened = file(extra)
     shown(opened)
     precondition(opened.group.tabs.map(\.url) == [nil, extra] && opened.group.selected === opened)
+    opened.group.tabs[0].show()
+    persist() // Keep the file unselected for the next launch with this workspace.
     print("PASS failed quit, continued editing, retry, Dock reopen and external file open while suspended")
 
 case "discard":
@@ -330,14 +332,19 @@ case "discard":
     print("PASS quit after explicit discard with permanently unavailable storage")
 
 case "opening":
-    let folder = directory.appendingPathComponent("Pending", isDirectory:true)
-    owner.startWorkspace(in:folder, opening:[large])
+    // The last launch argument already exists in the workspace. The first
+    // argument needs asynchronous loading and must not steal focus later.
+    owner.startWorkspace(in:retryWorkspace, opening:[large, extra])
     persist() // The large-file open is still queued when Quit arrives.
-    let manifest = folder.appendingPathComponent("workspace-v1.json")
-    guard owner.windows.count == 1, file(large).source != nil,
-          try String(contentsOf:manifest, encoding:.utf8).contains(large.lastPathComponent)
-    else { fail("quit skipped a pending open") }
-    print("PASS quit during asynchronous file open")
+    let group = file(extra).group
+    guard owner.windows.count == 3, file(large).source != nil,
+          group.tabs.map(\.url) == [nil, extra, large], group.selected === file(extra)
+    else { fail("queued open skipped a file or stole focus from the last launch argument") }
+    let state = try WorkspaceStore(in:retryWorkspace).load()
+    guard state.windows.count == 1, state.windows[0].selected == 1,
+          state.windows[0].tabs.map(\.url) == [nil, extra, large]
+    else { fail("quit skipped a pending open or saved the wrong selection") }
+    print("PASS ordered launch arguments and quit during asynchronous file open")
 
 default: fail("unknown phase")
 }
