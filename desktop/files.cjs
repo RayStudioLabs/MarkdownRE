@@ -75,6 +75,9 @@ function applyDocumentChanges(source, {beforeLength, length, changes}) {
 async function fileHash(file) {
   let handle;
   try {
+    // A saved path may now point at a FIFO or device. Opening either during
+    // session restore or an overwrite check can hang the app indefinitely.
+    if (!(await fs.stat(file)).isFile()) throw new Error('Not a regular file');
     handle = await fs.open(file, 'r');
     const hash = crypto.createHash('sha256');
     const chunk = Buffer.allocUnsafe(256 * 1024);

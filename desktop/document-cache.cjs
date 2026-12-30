@@ -46,6 +46,16 @@ async function readExactly(file, bytes, position) {
 function memoryFile() {
   const pages = [];
   return {
+    async writeFile(chunks) {
+      let position = 0;
+      for await (const bytes of chunks) {
+        for (let offset = 0; offset < bytes.length;) {
+          const {bytesWritten} = this.write(bytes, offset, bytes.length - offset, position);
+          position += bytesWritten;
+          offset += bytesWritten;
+        }
+      }
+    },
     write(bytes, offset, length, position) {
       const index = Math.floor(position / chunkBytes);
       const page = pages[index] ||= Buffer.alloc(chunkBytes);
@@ -305,12 +315,15 @@ async function buildSnapshot(input, info, file) {
   return {source:new DocumentSource(file, length), format:{...decoder.format(), hash:hash.digest('hex')}};
 }
 
-async function openDocumentFile(pathname, directory = os.tmpdir()) {
+async function openDocumentFile(pathname, directory = os.tmpdir(), pagedFallback = false) {
   const input = await fs.open(pathname, 'r');
   let file;
   try {
     const info = await input.stat();
-    if (info.isFile() && info.size >= minBytes) file = await privateFile(directory);
+    if (info.isFile() && info.size >= minBytes) {
+      file = await privateFile(directory);
+      if (!file && pagedFallback) file = memoryFile();
+    }
     if (file) {
       try {
         const result = await buildSnapshot(input, info, file);
@@ -322,6 +335,12 @@ async function openDocumentFile(pathname, directory = os.tmpdir()) {
         if (!outOfSpace(error)) throw error;
         await file.close();
         file = null;
+        if (pagedFallback) {
+          file = memoryFile();
+          const result = await buildSnapshot(input, info, file);
+          file = null;
+          return result;
+        }
       }
     }
     const {text, ...format} = decodeDocument(await input.readFile());
@@ -340,16 +359,23 @@ class DocumentSession {
   #failure;
   revision = 0;
   constructor(data) { this.replace(data); }
-  replace({source, text, format}) {
+  replace({source, text, format, recovered = false, deferred}) {
+    this.deferred = deferred;
     this.source = source;
     this.text = this.savedText = text;
     this.format = format;
+    // An unsaved restore must stay dirty until an explicit save or reload.
+    if (recovered) {
+      if (source) source.markSaved(null);
+      else this.savedText = undefined;
+    }
     this.needsResync = this.promoting = false;
     this.#failure = null;
     this.revision++;
   }
   get rejectedEdit() { return this.#failure; }
   get dirty() {
+    if (this.deferred) return this.deferred.dirty;
     return !!this.#failure || this.needsResync || (this.source ? this.source.dirty : this.text !== this.savedText);
   }
   get content() { return this.source ? {source:this.source.describe()} : {text:this.text}; }

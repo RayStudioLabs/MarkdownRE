@@ -1,8 +1,8 @@
 const {BaseWindow, screen} = require('electron');
 const path = require('node:path');
 
-// Each document keeps its own renderer. Moving a tab only reparents its view.
-function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
+// Once shown, a document keeps its own renderer. Moving a tab only reparents it.
+function createTabManager({send, name, confirmClose, dispose, updateChecks, mount, changed, quit}) {
   const recent = [];
   let drag;
 
@@ -41,7 +41,9 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
   }
 
   function activate(doc) {
+    if (!doc.view) mount(doc);
     const {win,view} = doc;
+    if (win.active !== doc) changed();
     win.active = doc;
     // The old renderer paints the new tab strip until the new renderer
     // has its own toolbar. A late displayReady cannot change selection.
@@ -69,6 +71,10 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
   function focus(doc) {
     const {win} = doc;
     activate(doc);
+    if (recent[0] !== win) {
+      remember(win);
+      changed();
+    }
     if (win.isMinimized()) win.restore();
     if (!win.isVisible()) win.show();
     if (!win.isFocused()) {
@@ -88,6 +94,7 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
   }
 
   function remove(win, tabs) {
+    changed();
     const index = win.tabs.indexOf(win.active);
     win.tabs = win.tabs.filter(tab => !tabs.includes(tab));
     if (tabs.includes(win.displayed)) detachView(win);
@@ -115,6 +122,13 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
     } finally {
       win.closing = false;
     }
+  }
+
+  function forget(doc) {
+    const {win} = doc;
+    remove(win,[doc]);
+    dispose(doc);
+    if (!win.tabs.length) win.destroy();
   }
 
   function contains(bounds, x, y) {
@@ -155,11 +169,21 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
     });
     win.tabs = [];
     remember(win);
-    win.on('focus', () => { remember(win); updateChecks(win); (win.displayed?.view || win.startView)?.webContents.focus(); });
-    win.on('resize', () => resize(win));
+    win.on('focus', () => {
+      remember(win);
+      updateChecks(win);
+      (win.displayed?.view || win.startView)?.webContents.focus();
+      if (win.active) changed();
+    });
+    win.on('resize', () => { resize(win); if (win.active) changed(); });
+    win.on('move', () => { if (win.active) changed(); });
     win.on('close', event => {
       event.preventDefault();
-      void close(win,[...win.tabs]);
+      if (win.closing) return;
+      // Closing the last document window suspends its session, just like
+      // quitting. Explicitly closing a tab, even the last, still removes it.
+      if (win.active && !recent.some(other => other !== win && other.active)) quit();
+      else void close(win,[...win.tabs]);
     });
     win.on('closed', () => {
       remember(win);
@@ -243,13 +267,37 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks}) {
     return win;
   }
 
+  function restore(docs, selected, bounds) {
+    const position = {};
+    if (bounds && ['x','y','width','height'].every(k => Number.isInteger(bounds[k]) && Math.abs(bounds[k]) < 1e6)
+        && bounds.width > 0 && bounds.height > 0) {
+      // A display may have been disconnected since the previous session.
+      const area = screen.getDisplayMatching(bounds).workArea;
+      const width = Math.max(600, Math.min(bounds.width, area.width));
+      const height = Math.max(400, Math.min(bounds.height, area.height));
+      const x = Math.max(area.x, Math.min(bounds.x, area.x + area.width - width));
+      const y = Math.max(area.y, Math.min(bounds.y, area.y + area.height - height));
+      Object.assign(position, {x,y,width,height});
+    }
+    const win = createWindow(position);
+    win.tabs = docs;
+    for (const doc of docs) doc.win = win;
+    activate(docs[selected]);
+    return win;
+  }
+
+  function windows() {
+    return recent.filter(win => win.active && !win.isDestroyed()).reverse();
+  }
+
   function add(doc, win = recent.find(win => !win.closing) || createWindow()) {
     doc.win = win;
     win.tabs.push(doc);
     activate(doc);
   }
 
-  return {add, attachStartPage, displayReady, focus, refresh, handle, last:() => recent[0], close:doc => close(doc.win,[doc])};
+  return {add, attachStartPage, displayReady, focus, refresh, handle, restore, windows, forget,
+    last:() => recent[0], close:doc => close(doc.win,[doc])};
 }
 
 module.exports = {createTabManager};
