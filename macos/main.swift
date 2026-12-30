@@ -443,9 +443,9 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         window.delegate = self
     }
 
-    func attach(_ doc: DocumentWindow) {
+    func attach(_ doc: DocumentWindow, at index: Int? = nil) {
         doc.group = self
-        tabs.append(doc)
+        tabs.insert(doc, at:index ?? tabs.count)
         doc.container.frame = window.contentView!.bounds
         doc.container.isHidden = true
         window.contentView!.addSubview(doc.container)
@@ -546,28 +546,57 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         doc.dispose()
     }
 
-    func transfer(_ doc: DocumentWindow, all: Bool, to destination: DocumentGroup) {
+    private func reorder(_ doc: DocumentWindow, at slot: Int) {
+        guard let from = tabs.firstIndex(of:doc), (0...tabs.count).contains(slot) else { return }
+        let to = slot > from ? slot - 1 : slot
+        guard from != to else { return }
+        // Keep the same document and WebView, including pending edits and undo.
+        tabs.remove(at:from)
+        tabs.insert(doc, at:to)
+        doc.show()
+    }
+
+    func transfer(_ doc: DocumentWindow, all: Bool, to destination: DocumentGroup, at slot: Int? = nil) {
         guard destination !== self, tabs.contains(doc) else { return }
         let moving = all ? tabs : [doc]
         let focus = all ? selected ?? doc : doc
+        let index = slot ?? destination.tabs.count
         destination.owner = owner
         remove(moving)
-        moving.forEach(destination.attach)
+        for (offset, tab) in moving.enumerated() { destination.attach(tab, at:index + offset) }
         focus.applyTheme(preferences.string(forKey:"theme") ?? "solarized-light")
         focus.show()
     }
 
     private weak var highlighted: DocumentWindow?
-    private func highlight(_ target: DocumentWindow?) {
-        guard target !== highlighted else { return }
-        highlighted?.send(["type":"tabTarget", "show":false])
+    private var highlightedX: CGFloat?
+    private func highlight(_ target: DocumentWindow?, x: CGFloat? = nil) {
+        guard target !== highlighted || x != highlightedX else { return }
+        if target !== highlighted { highlighted?.send(["type":"tabTarget", "show":false]) }
         highlighted = target
-        target?.send(["type":"tabTarget", "show":true])
+        highlightedX = x
+        var message: [String:Any] = ["type":"tabTarget", "show":true]
+        if let x { message["x"] = x }
+        target?.send(message)
     }
 
     // Match the shared #tab-bar height, in AppKit points at 100% zoom.
     private func overStrip(_ point: NSPoint) -> Bool {
         window.frame.contains(point) && point.y >= window.contentLayoutRect.maxY + window.frame.minY - 34
+    }
+
+    // Fractions of the strip width match the scrolled layout sent by tabs.js.
+    // Dropping over the document instead of the strip appends to the group.
+    private func stripX(at point: NSPoint) -> CGFloat? {
+        guard overStrip(point) else { return nil }
+        return (point.x - window.frame.minX) / window.frame.width
+    }
+
+    private func insertionIndex(at point: NSPoint) -> Int {
+        guard let x = stripX(at:point), let layout = displayed?.tabLayout,
+              layout.count == tabs.count else { return tabs.count }
+        let slot = ((x - layout.start) / layout.step).rounded()
+        return Int(max(0,min(CGFloat(tabs.count),slot)))
     }
 
     private func target(at point: NSPoint, titleBar: Bool) -> DocumentGroup? {
@@ -582,15 +611,23 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         return nil
     }
 
-    func drag(_ action: String, doc: DocumentWindow, all: Bool) {
+    func drag(_ action: String, doc: DocumentWindow, all: Bool, index: Int? = nil) {
         let point = NSEvent.mouseLocation
         switch action {
         case "start", "move":
+            guard action == "start" || draggingTab else { return }
             draggingTab = true
-            highlight(target(at:point, titleBar:false)?.displayed)
+            let other = target(at:point, titleBar:false)
+            highlight(other?.displayed, x:other?.stripX(at:point))
         case "cancel", "end":
+            guard draggingTab else { return }
             draggingTab = false
-            if action == "end" { drop(doc, all:all, at:point) } else { highlight(nil) }
+            highlight(nil)
+            if action == "end" {
+                if let index {
+                    if !all { reorder(doc, at:index) }
+                } else { drop(doc, all:all, at:point) }
+            }
             displayReadyTab()
         default: break
         }
@@ -599,10 +636,13 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
     func drop(_ doc: DocumentWindow, all: Bool, at point: NSPoint, titleBar: Bool = false) {
         highlight(nil)
         if let other = target(at:point, titleBar:titleBar) {
-            transfer(doc, all:all, to:other)
+            transfer(doc, all:all, to:other, at:other.insertionIndex(at:point))
             return
         }
-        if overStrip(point) { return }
+        if overStrip(point) {
+            if !all { reorder(doc, at:insertionIndex(at:point)) }
+            return
+        }
         guard !titleBar else { return }
         let destination = all || tabs.count == 1 ? self : DocumentGroup()
         let frame = window.frame
@@ -629,7 +669,9 @@ final class DocumentGroup: NSObject, NSWindowDelegate {
         // AppKit tracks the title-bar drag in its own event loop.
         let timer = Timer(timeInterval: 0.05, repeats:true) { [weak self] timer in
             if NSEvent.pressedMouseButtons & 1 != 0 {
-                self?.highlight(self?.target(at:NSEvent.mouseLocation, titleBar:true)?.selected)
+                let point = NSEvent.mouseLocation
+                let other = self?.target(at:point, titleBar:true)
+                self?.highlight(other?.displayed, x:other?.stripX(at:point))
                 return
             }
             timer.invalidate()
@@ -764,6 +806,7 @@ extension DocumentDecoder.Failure: LocalizedError {
 final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     let id = UUID().uuidString
     let tabID = UUID().uuidString
+    fileprivate var tabLayout: (start:CGFloat, step:CGFloat, count:Int)?
     let server: ResourceServer
     fileprivate(set) var group: DocumentGroup
     var window: NSWindow { group.window }
@@ -1282,14 +1325,25 @@ final class DocumentWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             guard restoreFailed, !restoring, let tab = pendingRestore, let owner = group.owner else { return }
             restoring = true
             owner.restoreTab(self, from:tab)
+        case "tabLayout":
+            if let start = data["start"] as? CGFloat, start.isFinite,
+               let step = data["step"] as? CGFloat, step.isFinite, step > 0,
+               let count = data["count"] as? Int, count == group.tabs.count {
+                tabLayout = (start,step,count)
+            }
         case "tab":
             guard group.displayed === self, let id = data["id"] as? String,
-                  let doc = group.tabs.first(where: { $0.tabID == id }) else { return }
-            switch data["action"] as? String {
+                  let action = data["action"] as? String else { return }
+            guard let doc = group.tabs.first(where: { $0.tabID == id }) else {
+                // The captured tab may already have closed. Release the
+                // borrowed strip so a pending renderer can become visible.
+                if action == "cancel" || action == "end" { group.drag("cancel", doc:self, all:false) }
+                return
+            }
+            switch action {
             case "select": doc.show()
             case "close": group.closeTab(doc)
-            case let action?: group.drag(action, doc:doc, all:data["all"] as? Bool == true)
-            case nil: break
+            default: group.drag(action, doc:doc, all:data["all"] as? Bool == true, index:data["index"] as? Int)
             }
         case "displayReady": showPreparedContent()
         case "openDocument": (NSApp.delegate as? AppDelegate)?.openDocument(nil)

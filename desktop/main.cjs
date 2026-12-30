@@ -701,6 +701,7 @@ async function start(){
     const doc=renderers.get(event.sender);
     if (!doc || !documents.has(doc.id) || event.senderFrame.url!==UI) return;
     switch(message.type){
+      case 'tabLayout':
       case 'tab':tabs.handle(doc,message);break;
       case 'displayReady':tabs.displayReady(doc);break;
       case 'ready':void present(doc);break;

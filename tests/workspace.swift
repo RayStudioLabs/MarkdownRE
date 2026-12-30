@@ -128,6 +128,16 @@ case "create":
     document.show()
     document.send(["type":"layout", "layout":"editor"])
     editor(document, layout:"editor")
+    // Moving the active editor must also change the persisted tab order.
+    document.web.evaluateJavaScript("""
+        (() => {
+            const id = document.querySelector('.document-tab.active').dataset.id;
+            for (const action of ['start','end'])
+                window.webkit.messageHandlers.app.postMessage({type:'tab',action,id,index:2});
+        })();
+    """)
+    wait("move editor to the second position") { document.group.tabs[1] === document }
+    precondition(document.group.selected === document && document.group.displayed === document)
     untitled.show() // Make the first group active, with one selected tab in each group.
     precondition(owner.lastGroup === untitled.group)
     queuePaste(document, prefix)
@@ -145,7 +155,7 @@ case "restore":
     let first = file(clean).group
     let second = file(large).group
     precondition(first !== second && first.tabs.map(\.url) == [clean, conflict, missing, nil])
-    precondition(second.tabs.map(\.url) == [large, inactive, nil])
+    precondition(second.tabs.map(\.url) == [inactive, large, nil])
     let untitled = first.tabs.last!
     let document = file(large)
     precondition(first.selected === untitled && second.selected === document)

@@ -70,13 +70,38 @@ const path = require('node:path');
     const [initial] = await waitFor(w=>app.windows().length===3 && w.length===1 && w[0].ids.length===3);
     assert.equal((await pickerParent()).id,empty.id);
     assert.equal(initial.id,empty.id);
-    const [,b,c] = initial.ids;
+    const [a,b,c] = initial.ids;
     assert.equal(initial.active,c);
     const pages = app.windows();
     await Promise.all(pages.map(page=>page.waitForSelector('#preview h1',{state:'attached'})));
     const headings = await Promise.all(pages.map(page=>page.locator('#preview h1').textContent()));
     const page = pages[headings.indexOf('c.md')];
     await page.waitForSelector('.document-tab:nth-child(3).active');
+    const other = pages[headings.indexOf('b.md')];
+    const dragActive = async (to,fraction,expected,cancel=false) => {
+      await page.locator('.document-tab.active .tab-select').hover();
+      const box = await page.locator('.document-tab').nth(to).boundingBox();
+      await page.mouse.down();
+      await page.mouse.move(box.x+box.width*fraction,box.y+box.height/2);
+      const marker = page.locator('#tab-insertion');
+      await marker.waitFor({state:'visible'});
+      if (cancel) await page.keyboard.press('Escape');
+      await page.mouse.up();
+      await marker.waitFor({state:'hidden'});
+      await page.waitForFunction(ids=>[...document.querySelectorAll('.document-tab')]
+        .map(el=>el.dataset.id).join()===ids.join(),expected);
+      const state = await current();
+      assert.equal(state.length,1);
+      assert.equal(state[0].id,initial.id);
+      assert.deepEqual(state[0].ids,expected);
+      assert.equal(state[0].displayed,c);
+      assert.equal(state[0].active,c);
+    };
+    await dragActive(0,.2,[a,b,c],true);
+    await dragActive(0,.2,[c,a,b]);
+    await dragActive(1,.8,[a,c,b]);
+    await dragActive(2,.8,[a,b,c]);
+    assert.equal(app.windows().length,3);
     await page.locator('.tab-close').first().click();
     await waitFor(w=>w[0].ids.length===2);
     assert.equal((await current())[0].active,c);
@@ -84,6 +109,10 @@ const path = require('node:path');
     await page.locator('.monaco-editor .view-lines').click();
     await page.keyboard.insertText('retained');
     await page.waitForSelector('.document-tab.active.dirty');
+    await dragActive(0,.2,[c,b]);
+    await dragActive(1,.8,[b,c]);
+    assert.match(await page.locator('.view-lines').innerText(),/retained/);
+    console.log('PASS mouse reorder left, middle and right, cancel, active editor and unsaved text');
 
     // Send screen coordinates through the same bridge used by pointer capture.
     const drop = (all,x,y) => page.evaluate(({all,x,y})=>{
@@ -98,14 +127,46 @@ const path = require('node:path');
       }
     },c);
     const target = (await current()).find(win=>win.active===b);
-    await drop(false,target.bounds.x+12,target.bounds.y+12);
+    const cross = action => page.evaluate(({action,x,y})=>{
+      const id = document.querySelector('.document-tab.active').dataset.id;
+      window.desktopBridge.postMessage({type:'tab',action,id,all:false,x,y});
+    },{action,x:target.bounds.x+50,y:target.bounds.y+12});
+    await cross('start');
+    const line = other.locator('#tab-insertion');
+    await line.waitFor({state:'visible'});
+    const left = (await other.locator('.document-tab').boundingBox()).x;
+    assert.ok(Math.abs((await line.boundingBox()).x + 1 - left) < 1.5);
+    await cross('cancel');
+    await line.waitFor({state:'hidden'});
+    assert.equal((await current()).length,2);
+    // Opening the unsaved-changes prompt can interrupt pointer capture.
+    // A delayed mouseup must neither transfer the tab nor leave a marker.
+    await cross('start');
+    await line.waitFor({state:'visible'});
+    await app.evaluate(({dialog,Menu},id)=>new Promise(shown=>{
+      const original = dialog.showMessageBox;
+      dialog.showMessageBox = () => new Promise(resolve=>{
+        globalThis.cancelTabClose = () => {
+          dialog.showMessageBox = original;
+          resolve({response:1});
+        };
+        shown();
+      });
+      Menu.getApplicationMenu().getMenuItemById('close-window-'+id).click();
+    }),c);
+    await cross('end');
+    await line.waitFor({state:'hidden'});
+    await app.evaluate(()=>globalThis.cancelTabClose());
+    assert.equal((await current()).length,2);
+    await cross('start');
+    await line.waitFor({state:'visible'});
+    await cross('end');
     await waitFor(w=>w.length===1 && w[0].active===c);
-    assert.deepEqual((await current())[0].ids,[b,c]);
+    assert.deepEqual((await current())[0].ids,[c,b]);
     await page.waitForSelector('.document-tab.active.dirty');
     await drop(false,target.bounds.x+200,target.bounds.y+150);
     const split = await waitFor(w=>w.length===2);
     // Keep a pointer captured on the old tab strip while New loads.
-    const other = pages[headings.indexOf('b.md')];
     const gesture = action => other.evaluate(({action,id})=>{
       window.desktopBridge.postMessage({type:'tab', action, id, x:0, y:0});
     },{action,id:String(b)});
@@ -150,7 +211,8 @@ const path = require('node:path');
     await page.waitForSelector('.document-tab:first-child.active.dirty');
     await page.keyboard.insertText('after');
     await page.waitForFunction(()=>document.querySelector('.view-lines').innerText.includes('beforeafter'));
-    await drop(true,target.bounds.x+12,target.bounds.y+12);
+    // Dropping over the document still appends the group in order.
+    await drop(true,target.bounds.x+12,target.bounds.y+120);
     const [merged] = await waitFor(w=>w.length===1);
     assert.deepEqual(merged.ids,[b,...pair.ids]);
     assert.equal(merged.active,c);

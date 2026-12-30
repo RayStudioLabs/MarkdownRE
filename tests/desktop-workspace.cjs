@@ -66,9 +66,9 @@ async function waitFor(read, condition) {
     dialog.showMessageBox=async()=>({response:2});
   });
   try {
-    await launch(a,b,c);
+    await launch(b,a,c);
     const [initial] = await waitFor(windows,ws=>ws.length===1 && ws[0].tabs.length===3 && ready(ws[0]));
-    const [first,,last] = initial.tabs;
+    const [,first,last] = initial.tabs;
     const third = await pageFor(last.id);
     await third.evaluate(({id,x,y})=>{
       for (const action of ['start','end']) window.desktopBridge.postMessage({type:'tab',action,id,all:false,x,y});
@@ -84,6 +84,16 @@ async function waitFor(read, condition) {
     await edit(page);
     await page.keyboard.insertText(' unsaved');
     await page.waitForSelector('.document-tab.active.dirty');
+    // Put A before B. The active view stays the same, but the next
+    // checkpoint and the fresh process must see the new order.
+    await page.locator('.document-tab:nth-child(2).active .tab-select').hover();
+    await page.mouse.down();
+    await page.mouse.move(45,15);
+    await page.waitForSelector('#tab-insertion');
+    await page.mouse.up();
+    await page.waitForSelector('.document-tab:first-child.active.dirty');
+    await waitFor(async()=>read().catch(()=>null), saved=>saved?.windows.some(group=>
+      group.tabs.length===2 && group.selected===0 && group.tabs[0].file===a && group.tabs[0].dirty));
     const created = app.waitForEvent('window');
     await app.evaluate(({BaseWindow,Menu},id)=>{
       const win = BaseWindow.getAllWindows().find(w=>w.active.id===id);

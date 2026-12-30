@@ -9,7 +9,25 @@
   -webkit-user-select: none;
   touch-action: none;
 }
-#tab-bar.tab-target { outline: 2px solid var(--accent); outline-offset: -2px; }
+#tab-insertion {
+  position: fixed;
+  top: 1px;
+  width: 2px;
+  height: 31px;
+  margin-left: -1px;
+  z-index: 1001;
+  pointer-events: none;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px var(--background);
+}
+#tab-insertion::before, #tab-insertion::after {
+  content: '';
+  position: absolute;
+  left: -3px;
+  border: 4px solid transparent;
+}
+#tab-insertion::before { top: 0; border-top-color: var(--accent); }
+#tab-insertion::after { bottom: 0; border-bottom-color: var(--accent); }
 #tab-bar.pending ~ :not(#toolbar), #tab-bar.pending ~ #toolbar #theme-menu { opacity: 0; }
 #tab-bar.pending .document-tab.active { cursor: progress; }
 #tab-bar #drag-tabs { cursor: grab; color: var(--muted); }
@@ -54,7 +72,8 @@
 .document-tab .tab-close:hover { background: var(--surface); color: var(--foreground); }
 .dirty .tab-close:not(:hover):not(:focus-visible) { font-size: 0; }
 .dirty .tab-close:not(:hover):not(:focus-visible)::before { content: '●'; font-size: 11px; color: var(--accent); }
-#tab-bar .dragging, #tab-bar .dragging * { cursor: grabbing; opacity: .72; }
+#tab-bar .dragging, #tab-bar .dragging * { cursor: grabbing; }
+#tab-bar .dragging { opacity: .55; }
 #tab-ghost, #tab-tip {
   position: fixed;
   top: 36px;

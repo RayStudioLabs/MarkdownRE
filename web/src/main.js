@@ -531,7 +531,7 @@ window.receiveNative = (message) => {
     splitTyping();
   }
   if(message.type==='tabs') tabs.update(message);
-  if(message.type==='tabTarget') tabs.highlight(message.show);
+  if(message.type==='tabTarget') tabs.highlight(message);
   if(message.type==='workspaceNotice') workspaceNotice(message);
   if(message.type==='find') find.open();
   if(message.type==='document') {

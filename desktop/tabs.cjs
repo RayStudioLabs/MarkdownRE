@@ -52,7 +52,7 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks, moun
       closeStartPage(win);
       win.displayed = doc;
       win.contentView.addChildView(view);
-      if (drag?.target?.win === win) highlight(win);
+      if (drag?.target?.win === win) highlight(win,drag.x);
     }
     resize(win);
     refresh(win);
@@ -149,20 +149,45 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks, moun
     });
   }
 
-  function highlight(target) {
-    const strip = target?.displayed;
-    if (!drag || strip === drag.target) return;
-    if (drag.target) send(drag.target,{type:'tabTarget',show:false});
-    drag.target = strip;
-    if (strip) send(strip,{type:'tabTarget',show:true});
+  // Only a drop on the strip has an x position. The document area keeps
+  // the existing append behavior. Use window-relative fractions like tabs.js.
+  function stripX(win, x, y) {
+    if (!win) return;
+    const bounds = win.getContentBounds();
+    if (contains({...bounds,height:34},x,y)) return (x - bounds.x) / bounds.width;
   }
 
-  function transfer(source, target, tabs, active) {
+  function insertionIndex(win, x) {
+    const layout = win.displayed?.tabLayout;
+    if (x == null || layout?.count !== win.tabs.length) return win.tabs.length;
+    return Math.max(0,Math.min(layout.count,Math.round((x - layout.start) / layout.step)));
+  }
+
+  function highlight(target, x) {
+    const strip = target?.displayed;
+    if (!drag || (strip === drag.target && drag.x === x)) return;
+    if (drag.target && drag.target !== strip) send(drag.target,{type:'tabTarget',show:false});
+    drag.target = strip;
+    drag.x = x;
+    if (strip) send(strip,{type:'tabTarget',show:true,x});
+  }
+
+  function reorder(win, tab, slot) {
+    const from = win.tabs.indexOf(tab);
+    if (from < 0 || !Number.isInteger(slot) || slot < 0 || slot > win.tabs.length) return;
+    const to = slot > from ? slot - 1 : slot;
+    if (from === to) return;
+    // Do not detach the view or select a neighbour during a local move.
+    win.tabs.splice(from,1);
+    win.tabs.splice(to,0,tab);
+    changed();
+    focus(tab);
+  }
+
+  function transfer(source, target, tabs, active, index = target.tabs.length) {
     remove(source,tabs);
-    for (const tab of tabs) {
-      tab.win = target;
-      target.tabs.push(tab);
-    }
+    for (const tab of tabs) tab.win = target;
+    target.tabs.splice(index,0,...tabs);
     focus(active);
     if (!source.tabs.length) source.destroy();
   }
@@ -215,12 +240,20 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks, moun
       moving = false;
       const {x,y} = screen.getCursorScreenPoint();
       const target = targetAt(win,x,y,true);
-      if (target) transfer(win,target,win.tabs,win.active);
+      if (target) transfer(win,target,win.tabs,win.active,insertionIndex(target,stripX(target,x,y)));
     });
     return win;
   }
 
-  function handle(sender, {action,id,all,x,y}) {
+  function handle(sender, message) {
+    const {type,id,all,x,y,index} = message;
+    let {action} = message;
+    if (type === 'tabLayout') {
+      const {start,step,count} = message;
+      if (Number.isFinite(start) && Number.isFinite(step) && step > 0 && count === sender.win.tabs.length)
+        sender.tabLayout = {start,step,count};
+      return;
+    }
     const source = sender.win;
     if (source.displayed !== sender) return;
     // A close prompt can interrupt pointer capture, then be cancelled.
@@ -231,20 +264,25 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks, moun
     const tab = source.tabs.find(doc => String(doc.id) === id);
     if (action === 'select' && tab) focus(tab);
     if (action === 'close' && tab) void close(source,[tab]);
-    if (action === 'start') {
+    if (action === 'start' && tab) {
       highlight(null);
       drag = {source,tab,all:all === true};
     }
     if (drag?.source !== source) return;
     if (action === 'start' || action === 'move') {
-      highlight(targetAt(source,x,y,false));
+      const target = targetAt(source,x,y,false);
+      highlight(target,stripX(target,x,y));
       return;
     }
     if (action !== 'end' && action !== 'cancel') return;
     const session = drag;
     highlight(null);
     drag = null;
-    if (action === 'end' && Number.isFinite(x) && Number.isFinite(y)) drop(source,session,x,y);
+    if (action === 'end' && Number.isFinite(x) && Number.isFinite(y)) {
+      if (index !== undefined) {
+        if (!session.all) reorder(source,session.tab,index);
+      } else drop(source,session,x,y);
+    }
     if (source.active?.painted && source.displayed !== source.active) activate(source.active);
   }
 
@@ -253,7 +291,11 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks, moun
     if (!source.tabs.includes(active)) return;
 
     let target = targetAt(source,x,y,false);
-    if (contains({...source.getContentBounds(),height:34},x,y)) return;
+    const localX = stripX(source,x,y);
+    if (localX != null) {
+      if (!session.all) reorder(source,active,insertionIndex(source,localX));
+      return;
+    }
     if (!target) {
       const {width,height} = source.getBounds();
       const screenArea = screen.getDisplayNearestPoint({x:Math.round(x),y:Math.round(y)}).workArea;
@@ -267,7 +309,7 @@ function createTabManager({send, name, confirmClose, dispose, updateChecks, moun
       }
       target = createWindow({...position,width,height});
     }
-    transfer(source,target,session.all ? source.tabs : [active],active);
+    transfer(source,target,session.all ? source.tabs : [active],active,insertionIndex(target,stripX(target,x,y)));
   }
 
   function attachStartPage(view) {

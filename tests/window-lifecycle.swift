@@ -452,6 +452,22 @@ while originalGroup.selected !== firstTab && Date() < selectionDeadline {
 precondition(originalGroup.selected === firstTab && secondTab.container.isHidden)
 firstTab.text = "unsaved"
 let firstWeb = firstTab.web
+let stripDeadline = Date(timeIntervalSinceNow: 8)
+while firstTab.tabLayout?.count != 2 && Date() < stripDeadline {
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+}
+precondition(firstTab.tabLayout?.count == 2)
+let barEnd = NSPoint(x:originalGroup.window.frame.maxX - 8, y:originalGroup.window.frame.maxY - 36)
+originalGroup.drop(firstTab, all:false, at:barEnd)
+precondition(originalGroup.tabs == [secondTab,firstTab] && originalGroup.selected === firstTab)
+originalGroup.drag("start", doc:firstTab, all:false)
+originalGroup.drag("cancel", doc:firstTab, all:false)
+originalGroup.drag("end", doc:firstTab, all:false, index:0)
+precondition(originalGroup.tabs == [secondTab,firstTab])
+originalGroup.drop(firstTab, all:false, at:NSPoint(x:originalGroup.window.frame.minX + 35, y:barEnd.y))
+precondition(originalGroup.tabs == [firstTab,secondTab] && originalGroup.displayed === firstTab)
+precondition(firstTab.web === firstWeb && firstTab.text == "unsaved")
+print("Tabs: reordered in place at both ends, cancelled without moving, retained WebView and unsaved changes")
 originalGroup.drop(firstTab, all:false, at:NSPoint(x:-20000,y:-20000))
 let detached = firstTab.group
 precondition(detached !== originalGroup && originalGroup.selected === secondTab)
